@@ -1,0 +1,11 @@
+# Representative overwrite-heavy workload. Values are intentionally small so
+# the same sequence can run in unit tests and in a constrained container.
+put alpha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa churn-001
+put beta bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb churn-002
+put gamma cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc churn-003
+put alpha AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA churn-004
+put beta BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB churn-005
+get alpha
+get gamma
+checkpoint
+

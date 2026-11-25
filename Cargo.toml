@@ -1,0 +1,19 @@
+[package]
+name = "orbitstripe"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A file-backed zoned sequential-write storage simulator"
+
+[lib]
+name = "orbitstripe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "orbitstripe"
+path = "src/main.rs"
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+

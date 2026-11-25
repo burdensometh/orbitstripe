@@ -1,0 +1,8 @@
+put account/one red correctness-001
+put account/two blue correctness-002
+get account/one
+put account/one green correctness-003
+get account/one
+delete account/two correctness-004
+checkpoint
+
