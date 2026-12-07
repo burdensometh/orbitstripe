@@ -1,0 +1,1 @@
+Filter<impl Iterator<Item = &SegmentRecord>, for<'a> fn(&'a SegmentRecord) -> bool {SegmentRecord::is_live}>

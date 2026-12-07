@@ -10,10 +10,12 @@ pub mod error;
 pub mod reclaim;
 pub mod recovery;
 pub mod service;
+pub mod takeover;
 pub mod types;
 pub mod verify;
 
 pub use crate::error::{Error, Result};
 pub use crate::service::{OpenMode, Store, StoreConfig, StoreStatus};
-pub use crate::types::{DeviceGeometry, Extent, SegmentRecord, ZoneId, ZoneReport, ZoneState};
+pub use crate::takeover::TakeoverReport;
+pub use crate::types::{DeviceGeometry, Extent, SegmentDamage, SegmentRecord, SegmentState, ZoneId, ZoneReport, ZoneState};
 

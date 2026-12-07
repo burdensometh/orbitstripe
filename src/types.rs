@@ -45,7 +45,6 @@ impl ZoneState {
     pub fn parse(value: &str) -> Option<Self> {
         match value { "empty" => Some(Self::Empty), "open" => Some(Self::Open), "closed" => Some(Self::Closed), "full" => Some(Self::Full), "offline" => Some(Self::Offline), _ => None }
     }
-    pub fn may_read(self) -> bool { !matches!(self, Self::Offline) }
     pub fn may_append(self) -> bool { matches!(self, Self::Open) }
 }
 
@@ -86,6 +85,30 @@ impl Extent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentState { Live, Deleted, Damaged }
+
+impl SegmentState {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Live => "live", Self::Deleted => "deleted", Self::Damaged => "damaged" }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value { "live" => Some(Self::Live), "deleted" => Some(Self::Deleted), "damaged" => Some(Self::Damaged), _ => None }
+    }
+}
+
+/// Forensic record of a current segment whose only live copy was unreadable
+/// during offline takeover.  The old extent is retained for diagnosis but the
+/// catalog no longer treats any bytes there as the key's current value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentDamage {
+    pub zone: ZoneId,
+    pub offset: u64,
+    pub version: u64,
+    pub commit_seq: CommitSeq,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentRecord {
     pub key: String,
@@ -93,11 +116,15 @@ pub struct SegmentRecord {
     pub commit_seq: CommitSeq,
     pub extent: Option<Extent>,
     pub request_id: String,
+    pub state: SegmentState,
+    pub damage: Option<SegmentDamage>,
 }
 
 impl SegmentRecord {
-    pub fn is_deleted(&self) -> bool { self.extent.is_none() }
-    pub fn logical_len(&self) -> u64 { self.extent.as_ref().map(|v| v.logical_len).unwrap_or(0) }
+    pub fn is_deleted(&self) -> bool { self.state == SegmentState::Deleted }
+    pub fn is_damaged(&self) -> bool { self.state == SegmentState::Damaged }
+    pub fn is_live(&self) -> bool { self.state == SegmentState::Live }
+    pub fn logical_len(&self) -> u64 { if self.is_live() { self.extent.as_ref().map(|v| v.logical_len).unwrap_or(0) } else { 0 } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

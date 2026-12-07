@@ -1,9 +1,9 @@
 //! Independent device scan, catalog comparison, and rebuild reference.
 
 use crate::catalog::Catalog;
-use crate::device::{ScanStop, ZonedDevice};
+use crate::device::{DamagedFrame, ScanStop, ZonedDevice};
 use crate::error::{Error, Result};
-use crate::types::{FrameKind, ScannedFrame, SegmentRecord, ZoneId, ZoneUsage};
+use crate::types::{FrameKind, ScannedFrame, SegmentRecord, SegmentState, ZoneId, ZoneUsage};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,11 +23,14 @@ pub struct VerifyReport {
     pub zones_scanned: usize,
     pub frames_scanned: usize,
     pub live_records_checked: usize,
+    pub damaged_records: usize,
+    pub damaged_frames: usize,
     pub orphan_frames: usize,
     pub torn_tails: usize,
     pub issues: Vec<VerifyIssue>,
     pub reconstructed: BTreeMap<String, RebuiltRecord>,
     pub calculated_usage: BTreeMap<ZoneId, ZoneUsage>,
+    pub damaged_keys: Vec<String>,
 }
 
 impl VerifyReport {
@@ -49,13 +52,23 @@ pub fn verify(device: &mut ZonedDevice, catalog: &Catalog) -> Result<VerifyRepor
     let scans = device.scan_all(true)?;
     report.zones_scanned = scans.len();
     let mut frames_by_identity = HashMap::new();
+    let mut damaged_by_identity: HashMap<(ZoneId, u64, u64), &DamagedFrame> = HashMap::new();
     let mut all = Vec::new();
-    for scan in scans {
-        if let ScanStop::TornTail { offset, reason } = scan.stop {
+    for scan in &scans {
+        if let ScanStop::TornTail { offset, reason } = &scan.stop {
             report.torn_tails += 1;
             report.issues.push(VerifyIssue { severity: IssueSeverity::Warning, code: "TORN_TAIL", message: format!("scan stopped at {offset}: {reason}"), zone: Some(scan.zone), key: None });
         }
-        for scanned in scan.frames {
+        for damaged in &scan.damaged {
+            report.damaged_frames += 1;
+            let identity = (damaged.zone, damaged.offset, device.report(damaged.zone).map(|r| r.generation).unwrap_or(0));
+            damaged_by_identity.insert(identity, damaged);
+            let usage = report.calculated_usage.entry(damaged.zone).or_default();
+            usage.physical_bytes = usage.physical_bytes.saturating_add(damaged.physical_len);
+            usage.frame_count = usage.frame_count.saturating_add(1);
+            usage.dead_bytes = usage.dead_bytes.saturating_add(damaged.physical_len);
+        }
+        for scanned in &scan.frames {
             report.frames_scanned += 1;
             let identity = (scanned.extent.zone, scanned.extent.offset, scanned.extent.generation);
             if frames_by_identity.insert(identity, scanned.clone()).is_some() {
@@ -64,13 +77,14 @@ pub fn verify(device: &mut ZonedDevice, catalog: &Catalog) -> Result<VerifyRepor
             let usage = report.calculated_usage.entry(scanned.extent.zone).or_default();
             usage.physical_bytes = usage.physical_bytes.saturating_add(scanned.extent.physical_len);
             usage.frame_count = usage.frame_count.saturating_add(1);
-            all.push(scanned);
+            all.push(scanned.clone());
         }
     }
     report.reconstructed = rebuild_records(&all);
     let mut referenced = HashMap::new();
     for record in catalog.records() {
         if let Some(extent) = &record.extent {
+            debug_assert!(record.is_live(), "only live records may reference extents");
             report.live_records_checked += 1;
             let identity = (extent.zone, extent.offset, extent.generation);
             referenced.insert(identity, record.key.clone());
@@ -85,13 +99,48 @@ pub fn verify(device: &mut ZonedDevice, catalog: &Catalog) -> Result<VerifyRepor
                 }
             }
         }
-        match report.reconstructed.get(&record.key) {
-            Some(rebuilt) if rebuilt.version == record.version && rebuilt.commit_seq == record.commit_seq => {}
-            Some(rebuilt) => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "VERSION_AUTHORITY_DIVERGED", message: format!("catalog is v{}@{}, scan selects v{}@{}", record.version, record.commit_seq, rebuilt.version, rebuilt.commit_seq), zone: record.extent.as_ref().map(|e| e.zone), key: Some(record.key.clone()) }),
-            None if record.is_deleted() => {}
-            None => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "REBUILD_MISSING_KEY", message: "independent rebuild did not find current key".into(), zone: record.extent.as_ref().map(|e| e.zone), key: Some(record.key.clone()) }),
+        match record.state {
+            SegmentState::Damaged => {
+                report.damaged_records += 1;
+                report.damaged_keys.push(record.key.clone());
+                let damage = record.damage.as_ref().expect("damaged record carries forensics");
+                let rebuilt = report.reconstructed.get(&record.key);
+                let stale_version = rebuilt.map(|r| r.version).unwrap_or(0);
+                let note = if rebuilt.is_some() {
+                    format!("only older version {stale_version} remains on media; it must not serve as the current value")
+                } else {
+                    "no frame for this key remains readable on the media".to_string()
+                };
+                // One authoritative error per damaged key.  The independent
+                // scanner agrees (its frame is unreadable) and the catalog
+                // names the exact key, so the two authorities cannot diverge.
+                report.issues.push(VerifyIssue {
+                    severity: IssueSeverity::Error,
+                    code: "DAMAGED_SEGMENT",
+                    message: format!("current version {} at zone {} offset {} is unreadable: {}; {note}", record.version, damage.zone, damage.offset, damage.reason),
+                    zone: Some(damage.zone),
+                    key: Some(record.key.clone()),
+                });
+                let frame_identity = (damage.zone, damage.offset, device.report(damage.zone).map(|r| r.generation).unwrap_or(0));
+                if let Some(frame) = damaged_by_identity.get(&frame_identity) {
+                    report.issues.push(VerifyIssue {
+                        severity: IssueSeverity::Warning,
+                        code: "DAMAGED_FRAME_OBSERVED",
+                        message: format!("scan independently failed on the same frame: {}", frame.reason),
+                        zone: Some(damage.zone),
+                        key: Some(record.key.clone()),
+                    });
+                }
+            }
+            SegmentState::Deleted => {}
+            SegmentState::Live => match report.reconstructed.get(&record.key) {
+                Some(rebuilt) if rebuilt.version == record.version && rebuilt.commit_seq == record.commit_seq => {}
+                Some(rebuilt) => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "VERSION_AUTHORITY_DIVERGED", message: format!("catalog is v{}@{}, scan selects v{}@{}", record.version, record.commit_seq, rebuilt.version, rebuilt.commit_seq), zone: record.extent.as_ref().map(|e| e.zone), key: Some(record.key.clone()) }),
+                None => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "REBUILD_MISSING_KEY", message: "independent rebuild did not find current key".into(), zone: record.extent.as_ref().map(|e| e.zone), key: Some(record.key.clone()) }),
+            },
         }
     }
+    report.damaged_keys.sort();
     for scanned in &all {
         let identity = (scanned.extent.zone, scanned.extent.offset, scanned.extent.generation);
         if !referenced.contains_key(&identity) {
@@ -139,6 +188,11 @@ pub fn require_clean(report: &VerifyReport) -> Result<()> {
 pub fn compare_catalog_rebuild(catalog: &Catalog, rebuilt: &BTreeMap<String, RebuiltRecord>) -> Vec<String> {
     let mut differences = Vec::new();
     for record in catalog.records() {
+        if record.is_damaged() {
+            // A damaged key legitimately has no authoritative rebuilt current
+            // value; any frame the scan still sees for it is an older version.
+            continue;
+        }
         match rebuilt.get(&record.key) {
             None => differences.push(format!("{} missing from rebuild", record.key)),
             Some(value) if value.version != record.version => differences.push(format!("{} version {} != {}", record.key, record.version, value.version)),
@@ -153,6 +207,10 @@ pub fn compare_catalog_rebuild(catalog: &Catalog, rebuilt: &BTreeMap<String, Reb
 }
 
 pub fn validate_record_bytes(device: &mut ZonedDevice, record: &SegmentRecord) -> Result<()> {
+    if record.is_damaged() {
+        let reason = record.damage.as_ref().map(|d| d.reason.clone()).unwrap_or_else(|| "no readable current copy".into());
+        return Err(Error::SegmentDamaged { key: record.key.clone(), reason });
+    }
     let extent = record.extent.as_ref().ok_or_else(|| Error::DeletedSegment(record.key.clone()))?;
     let frame = device.read_frame(extent)?;
     if frame.key != record.key || frame.version != record.version || frame.commit_seq > record.commit_seq {

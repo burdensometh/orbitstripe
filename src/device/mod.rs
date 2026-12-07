@@ -38,9 +38,18 @@ pub enum ScanStop {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamagedFrame {
+    pub zone: ZoneId,
+    pub offset: u64,
+    pub physical_len: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneScan {
     pub zone: ZoneId,
     pub frames: Vec<ScannedFrame>,
+    pub damaged: Vec<DamagedFrame>,
     pub stop: ScanStop,
     pub observed_frontier: u64,
 }
@@ -191,7 +200,8 @@ impl ZonedDevice {
     pub fn read_frame(&mut self, extent: &Extent) -> Result<Frame> {
         extent.validate(&self.geometry)?;
         let report = self.report(extent.zone)?;
-        if !report.state.may_read() { return Err(Error::ZoneNotWritable { zone: extent.zone, state: report.state.to_string() }); }
+        // An offline zone rejects appends but its surviving frames stay
+        // readable so offline takeover can relocate the valid segments.
         if report.generation != extent.generation { return Err(Error::InvalidState(format!("extent generation {} is stale; zone {} is generation {}", extent.generation, extent.zone, report.generation))); }
         if extent.end().unwrap() > report.write_pointer { return Err(Error::InvalidState("extent extends past reported write pointer".into())); }
         let absolute = self.geometry.zone_base(extent.zone)?.checked_add(extent.offset).unwrap();
@@ -207,6 +217,7 @@ impl ZonedDevice {
     pub fn scan_zone(&mut self, zone: ZoneId, tolerate_torn_tail: bool) -> Result<ZoneScan> {
         let report = self.report(zone)?.clone();
         let mut frames = Vec::new();
+        let mut damaged = Vec::new();
         let mut offset = 0u64;
         while offset < report.write_pointer {
             let absolute = self.geometry.zone_base(zone)?.checked_add(offset).unwrap();
@@ -214,38 +225,47 @@ impl ZonedDevice {
             let mut header = [0u8; HEADER_LEN];
             if let Err(err) = self.file.read_exact(&mut header) {
                 let reason = format!("header read failed: {err}");
-                if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
+                if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, damaged, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
                 return Err(Error::CorruptFrame { zone, offset, reason });
             }
             if header.iter().all(|v| *v == 0) {
-                return Ok(ZoneScan { zone, frames, stop: ScanStop::ZeroHeader, observed_frontier: offset });
+                return Ok(ZoneScan { zone, frames, damaged, stop: ScanStop::ZeroHeader, observed_frontier: offset });
             }
             let physical_len = match header_physical_len(&header) {
                 Ok(value) if value >= HEADER_LEN as u64 && value <= report.write_pointer - offset => value,
                 Ok(value) => {
                     let reason = format!("declared frame length {value} leaves reported frontier {}", report.write_pointer);
-                    if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
+                    if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, damaged, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
                     return Err(Error::CorruptFrame { zone, offset, reason });
                 }
                 Err(reason) => {
-                    if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
+                    if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, damaged, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
                     return Err(Error::CorruptFrame { zone, offset, reason });
                 }
             };
             self.file.seek(SeekFrom::Start(absolute))?;
             let mut bytes = vec![0u8; physical_len as usize];
-            self.file.read_exact(&mut bytes)?;
+            if let Err(err) = self.file.read_exact(&mut bytes) {
+                let reason = format!("frame read failed: {err}");
+                if tolerate_torn_tail { damaged.push(DamagedFrame { zone, offset, physical_len, reason }); offset = offset.checked_add(physical_len).unwrap(); continue; }
+                return Err(Error::CorruptFrame { zone, offset, reason });
+            }
             match decode_frame(&bytes, zone, offset) {
                 Ok(frame) => {
                     let extent = Extent { zone, offset, physical_len, logical_len: frame.value.len() as u64, checksum: frame.payload_checksum(), generation: report.generation };
                     frames.push(ScannedFrame { extent, frame });
                 }
-                Err(err) if tolerate_torn_tail => return Ok(ZoneScan { zone, frames, stop: ScanStop::TornTail { offset, reason: err.to_string() }, observed_frontier: offset }),
+                Err(err) if tolerate_torn_tail => {
+                    // The frame header is intact so the write pointer is still
+                    // trustworthy: record the damage and keep scanning later
+                    // frames instead of declaring the whole zone unreadable.
+                    damaged.push(DamagedFrame { zone, offset, physical_len, reason: err.to_string() });
+                }
                 Err(err) => return Err(err),
             }
-            offset += physical_len;
+            offset = offset.checked_add(physical_len).unwrap();
         }
-        Ok(ZoneScan { zone, frames, stop: ScanStop::WritePointer, observed_frontier: offset })
+        Ok(ZoneScan { zone, frames, damaged, stop: ScanStop::WritePointer, observed_frontier: offset })
     }
 
     pub fn scan_all(&mut self, tolerate_torn_tail: bool) -> Result<Vec<ZoneScan>> {
@@ -270,6 +290,42 @@ impl ZonedDevice {
     }
 
     pub fn sync(&mut self) -> Result<()> { self.file.sync_all()?; Ok(()) }
+
+    /// Diagnostic control: flip a payload byte inside an extent so subsequent
+    /// reads fail the frame checksum.  It models media damage inside a zone
+    /// that the device then reports offline; it never changes write pointers
+    /// or zone generation, so the catalog keeps referring to this extent until
+    /// offline takeover reclassifies the key.
+    pub fn damage_extent(&mut self, extent: &Extent) -> Result<()> {
+        self.ensure_writable()?;
+        extent.validate(&self.geometry)?;
+        let report = self.report(extent.zone)?.clone();
+        if report.generation != extent.generation { return Err(Error::InvalidState("cannot damage an extent from a stale zone generation".into())); }
+        if extent.logical_len == 0 { return Err(Error::InvalidArgument("extent has no value bytes to damage".into())); }
+        // Read the frame header to locate the value bytes.  The frame header
+        // and declared layout stay intact (so the write pointer remains
+        // trustworthy); only a value byte flips, guaranteeing a payload
+        // checksum failure rather than corruption of zero padding.
+        let base = self.geometry.zone_base(extent.zone)?.checked_add(extent.offset).unwrap();
+        self.file.seek(SeekFrom::Start(base))?;
+        let mut header = [0u8; HEADER_LEN];
+        self.file.read_exact(&mut header)?;
+        let key_len = u32::from_le_bytes(header[40..44].try_into().unwrap()) as u64;
+        let value_len = u32::from_le_bytes(header[44..48].try_into().unwrap()) as u64;
+        if value_len != extent.logical_len {
+            return Err(Error::InvalidState("frame header value length disagrees with extent".into()));
+        }
+        let value_offset = base.checked_add(HEADER_LEN as u64).and_then(|v| v.checked_add(key_len)).unwrap();
+        let target = value_offset.checked_add(value_len / 2).unwrap();
+        self.file.seek(SeekFrom::Start(target))?;
+        let mut byte = [0u8; 1];
+        self.file.read_exact(&mut byte)?;
+        byte[0] ^= 0xFF;
+        self.file.seek(SeekFrom::Start(target))?;
+        self.file.write_all(&byte)?;
+        self.file.sync_data()?;
+        Ok(())
+    }
 
     fn persist_zone_meta(&mut self) -> Result<()> {
         let mut body = String::new();

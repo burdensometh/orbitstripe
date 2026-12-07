@@ -41,11 +41,24 @@ A prepare without commit is not readable. A commit after the last checkpoint is 
 
 Relocation writes `relocate-begin`, appends copies outside the victim, writes one `relocate-move` per copy, and then writes `relocate-commit`. Only after that durable boundary does the catalog swap all referenced extents as one operation. The victim is reset after no live record references it; `zone-reset` records the new generation. A stale extent can therefore never become valid merely because its byte offset is reused.
 
+## Offline takeover ordering
+
+When the device reports a zone `offline`, the zone can no longer be opened or appended to, so no new write can enter it, but its surviving frames stay readable. Takeover is a separate journaled transaction that never resets the failed zone:
+
+1. `takeover-begin` names the failed zone and a new commit sequence.
+2. Each still-readable current frame is copied outside the failed zone as a relocated frame and paired with a `takeover-move`.
+3. Each current frame that cannot be read produces a `takeover-damage` record carrying the key, its logical version, the failed extent, and the concrete read failure. The key is reclassified as `damaged` rather than silently dropped.
+4. `takeover-commit` is the single durable publish boundary. Only then does the catalog atomically swap relocated extents and mark damaged keys.
+
+A damaged key retains the failed extent only as forensics. The catalog holds no readable extent for it, so an older frame still present on the media can never masquerade as its current value: readers receive an explicit damaged-segment error and the independent scanner lists the same key. A crash before `takeover-commit` leaves the old mapping authoritative; recovery discards the uncommitted transaction and takeover can be retried idempotently. Takeover is journal-only (the zone is never reset), so reopening from checkpoint plus journal reconstructs the identical damaged and relocated key sets.
+
 ## Zone metadata
 
-`zones.meta` begins `ORBIT-ZONES|2`, then geometry, one ordered record per zone, and a file checksum. States are `empty`, `open`, `closed`, `full`, and `offline`. `write_pointer` is zone-relative. `generation` starts at one and increases on reset; `reset_count` is diagnostic history.
+`zones.meta` begins `ORBIT-ZONES|2`, then geometry, one ordered record per zone, and a file checksum. States are `empty`, `open`, `closed`, `full`, and `offline`. An offline zone rejects every append and can never return to `open`; its write pointer and generation are frozen so the surviving frames remain independently scannable. `write_pointer` is zone-relative. `generation` starts at one and increases on reset; `reset_count` is diagnostic history.
 
 ## Catalog checkpoint
 
-`catalog.chk` begins `ORBIT-CHECKPOINT|2`. It includes geometry, the last committed sequence, mutation epoch, zone accounting, current segment records, and idempotency outcomes. Hex encoding protects arbitrary UTF-8 delimiters without changing identity. The final checksum covers every previous line including newlines.
+`catalog.chk` begins `ORBIT-CHECKPOINT|3`. It includes geometry, the last committed sequence, mutation epoch, zone accounting, current segment records, and idempotency outcomes. Hex encoding protects arbitrary UTF-8 delimiters without changing identity. The final checksum covers every previous line including newlines.
+
+Each `segment` line carries an explicit state token: `v` (live, followed by its six-field extent), `d` (deleted, no extent), or `x` (damaged, no extent plus the forensic zone, offset, and hex-encoded failure reason). Each `request` line carries the same state token, so a replayed idempotency outcome cannot turn a damaged or deleted key back into a live one. Version 2 checkpoints have no state or forensics fields; version 3 is the first format that can persist offline-takeover results.
 

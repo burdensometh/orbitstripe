@@ -1,10 +1,10 @@
 //! Write-ahead journal, checkpoints, and deterministic catalog recovery.
 
-use crate::catalog::{Catalog, CatalogSnapshot, RequestOutcome};
+use crate::catalog::{Catalog, CatalogSnapshot, DamagedSegment, RequestOutcome};
 use crate::device::ZonedDevice;
 use crate::encoding::{atomic_write, checksum64, decode_hex, encode_hex, metadata_error, parse_u32, parse_u64, split_exact};
 use crate::error::{Error, Result};
-use crate::types::{CommitSeq, DeviceGeometry, Extent, FrameKind, SegmentRecord, ZoneUsage};
+use crate::types::{CommitSeq, DeviceGeometry, Extent, FrameKind, SegmentDamage, SegmentRecord, SegmentState, ZoneUsage};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 const JOURNAL_FILE: &str = "journal.log";
 const CHECKPOINT_FILE: &str = "catalog.chk";
 const JOURNAL_MAGIC: &str = "ORBIT-JOURNAL|2";
-const CHECKPOINT_MAGIC: &str = "ORBIT-CHECKPOINT|2";
+const CHECKPOINT_MAGIC: &str = "ORBIT-CHECKPOINT|3";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JournalRecord {
@@ -24,6 +24,10 @@ pub enum JournalRecord {
     RelocateCommit { seq: CommitSeq },
     ZoneReset { seq: CommitSeq, zone: u32, generation: u64 },
     Checkpoint { seq: CommitSeq, checksum: u64 },
+    TakeoverBegin { seq: CommitSeq, zone: u32 },
+    TakeoverMove { seq: CommitSeq, key: String, old_extent: Extent, new_extent: Extent },
+    TakeoverDamage { seq: CommitSeq, damaged: DamagedSegment },
+    TakeoverCommit { seq: CommitSeq, zone: u32 },
 }
 
 impl JournalRecord {
@@ -31,7 +35,8 @@ impl JournalRecord {
         match self {
             Self::Prepare { seq, .. } | Self::Commit { seq, .. } | Self::RelocateBegin { seq, .. } |
             Self::RelocateMove { seq, .. } | Self::RelocateCommit { seq } | Self::ZoneReset { seq, .. } |
-            Self::Checkpoint { seq, .. } => *seq,
+            Self::Checkpoint { seq, .. } | Self::TakeoverBegin { seq, .. } | Self::TakeoverMove { seq, .. } |
+            Self::TakeoverDamage { seq, .. } | Self::TakeoverCommit { seq, .. } => *seq,
         }
     }
 
@@ -44,6 +49,15 @@ impl JournalRecord {
             Self::RelocateCommit { seq } => format!("relocate-commit|{seq}"),
             Self::ZoneReset { seq, zone, generation } => format!("zone-reset|{seq}|{zone}|{generation}"),
             Self::Checkpoint { seq, checksum } => format!("checkpoint|{seq}|{checksum:016x}"),
+            Self::TakeoverBegin { seq, zone } => format!("takeover-begin|{seq}|{zone}"),
+            Self::TakeoverMove { seq, key, old_extent, new_extent } => format!("takeover-move|{seq}|{}|{}|{}", encode_hex(key.as_bytes()), encode_extent(old_extent), encode_extent(new_extent)),
+            Self::TakeoverDamage { seq, damaged } => format!(
+                "takeover-damage|{seq}|{}|{}|{}|{}|{}|{}|{}",
+                encode_hex(damaged.key.as_bytes()), damaged.version, damaged.commit_seq,
+                encode_hex(damaged.request_id.as_bytes()), damaged.damage.zone, damaged.damage.offset,
+                encode_hex(damaged.damage.reason.as_bytes()),
+            ),
+            Self::TakeoverCommit { seq, zone } => format!("takeover-commit|{seq}|{zone}"),
         }
     }
 
@@ -71,6 +85,30 @@ impl JournalRecord {
             Some("relocate-commit") if fields.len() == 2 => Ok(Self::RelocateCommit { seq: parse_u64(fields[1], "sequence")? }),
             Some("zone-reset") if fields.len() == 4 => Ok(Self::ZoneReset { seq: parse_u64(fields[1], "sequence")?, zone: parse_u32(fields[2], "zone")?, generation: parse_u64(fields[3], "generation")? }),
             Some("checkpoint") if fields.len() == 3 => Ok(Self::Checkpoint { seq: parse_u64(fields[1], "sequence")?, checksum: u64::from_str_radix(fields[2], 16).map_err(|_| "invalid checkpoint checksum")? }),
+            Some("takeover-begin") if fields.len() == 3 => Ok(Self::TakeoverBegin { seq: parse_u64(fields[1], "sequence")?, zone: parse_u32(fields[2], "zone")? }),
+            Some("takeover-move") if fields.len() == 15 => Ok(Self::TakeoverMove {
+                seq: parse_u64(fields[1], "sequence")?,
+                key: String::from_utf8(decode_hex(fields[2])?).map_err(|_| "key is not UTF-8")?,
+                old_extent: decode_extent(&fields[3..9])?,
+                new_extent: decode_extent(&fields[9..15])?,
+            }),
+            Some("takeover-damage") if fields.len() == 9 => Ok(Self::TakeoverDamage {
+                seq: parse_u64(fields[1], "sequence")?,
+                damaged: DamagedSegment {
+                    key: String::from_utf8(decode_hex(fields[2])?).map_err(|_| "key is not UTF-8")?,
+                    version: parse_u64(fields[3], "version")?,
+                    commit_seq: parse_u64(fields[4], "sequence")?,
+                    request_id: String::from_utf8(decode_hex(fields[5])?).map_err(|_| "request id is not UTF-8")?,
+                    damage: SegmentDamage {
+                        zone: parse_u32(fields[6], "zone")?,
+                        offset: parse_u64(fields[7], "offset")?,
+                        version: parse_u64(fields[3], "version")?,
+                        commit_seq: parse_u64(fields[4], "sequence")?,
+                        reason: String::from_utf8(decode_hex(fields[8])?).map_err(|_| "damage reason is not UTF-8")?,
+                    },
+                },
+            }),
+            Some("takeover-commit") if fields.len() == 3 => Ok(Self::TakeoverCommit { seq: parse_u64(fields[1], "sequence")?, zone: parse_u32(fields[2], "zone")? }),
             Some(kind) => Err(format!("invalid {kind} journal record with {} fields", fields.len())),
             None => Err("empty journal record".into()),
         }
@@ -183,12 +221,25 @@ impl CheckpointStore {
             body.push_str(&format!("usage|{zone}|{}|{}|{}|{}|{}\n", usage.physical_bytes, usage.live_bytes, usage.dead_bytes, usage.frame_count, usage.live_segments));
         }
         for record in snapshot.records {
-            let extent = record.extent.as_ref().map(encode_extent).unwrap_or_else(|| "-|-|-|-|-|-".into());
-            body.push_str(&format!("segment|{}|{}|{}|{}|{}\n", encode_hex(record.key.as_bytes()), record.version, record.commit_seq, encode_hex(record.request_id.as_bytes()), extent));
+            let (extent, state_token) = match record.state {
+                SegmentState::Live => (record.extent.as_ref().map(encode_extent).unwrap_or_else(|| "-|-|-|-|-|-".into()), "v"),
+                SegmentState::Deleted => ("-|-|-|-|-|-".into(), "d"),
+                SegmentState::Damaged => ("-|-|-|-|-|-".into(), "x"),
+            };
+            let damage = record.damage.as_ref();
+            let damage_zone = damage.map(|d| d.zone.to_string()).unwrap_or_else(|| "-".into());
+            let damage_offset = damage.map(|d| d.offset.to_string()).unwrap_or_else(|| "-".into());
+            let damage_reason = damage.map(|d| encode_hex(d.reason.as_bytes())).unwrap_or_else(|| "-".into());
+            body.push_str(&format!(
+                "segment|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                encode_hex(record.key.as_bytes()), record.version, record.commit_seq,
+                encode_hex(record.request_id.as_bytes()), state_token, extent, damage_zone, damage_offset, damage_reason,
+            ));
         }
         for (request, outcome) in snapshot.requests {
             let extent = outcome.extent.as_ref().map(encode_extent).unwrap_or_else(|| "-|-|-|-|-|-".into());
-            body.push_str(&format!("request|{}|{}|{}|{}|{}|{}|{}\n", encode_hex(request.as_bytes()), encode_hex(outcome.key.as_bytes()), outcome.version, outcome.commit_seq, u8::from(outcome.deleted), extent, if outcome.deleted { "d" } else { "v" }));
+            let state_token = if outcome.damaged { "x" } else if outcome.deleted { "d" } else { "v" };
+            body.push_str(&format!("request|{}|{}|{}|{}|{}|{}|{}\n", encode_hex(request.as_bytes()), encode_hex(outcome.key.as_bytes()), outcome.version, outcome.commit_seq, state_token, extent, u8::from(outcome.deleted || outcome.damaged)));
         }
         let checksum = checksum64(body.as_bytes());
         body.push_str(&format!("checksum|{checksum:016x}\n"));
@@ -238,19 +289,59 @@ impl CheckpointStore {
                         live_segments: parse_u64(fields[6], "live segments").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                     }
                 )),
-                Some("segment") if fields.len() == 11 => {
-                    let extent = decode_optional_extent(&fields[5..11]).map_err(|e| metadata_error(&self.path, index + 1, e))?;
+                Some("segment") if fields.len() == 15 => {
+                    let state = match fields[5] {
+                        "v" => SegmentState::Live,
+                        "d" => SegmentState::Deleted,
+                        "x" => SegmentState::Damaged,
+                        other => return Err(metadata_error(&self.path, index + 1, format!("invalid segment state {other}"))),
+                    };
+                    let extent = decode_optional_extent(&fields[6..12]).map_err(|e| metadata_error(&self.path, index + 1, e))?;
+                    let damage = if state == SegmentState::Damaged {
+                        if fields[12] == "-" || fields[13] == "-" || fields[14] == "-" {
+                            return Err(metadata_error(&self.path, index + 1, "damaged segment missing forensics"));
+                        }
+                        let version = parse_u64(fields[2], "version").map_err(|e| metadata_error(&self.path, index + 1, e))?;
+                        let commit_seq = parse_u64(fields[3], "sequence").map_err(|e| metadata_error(&self.path, index + 1, e))?;
+                        Some(SegmentDamage {
+                            zone: parse_u32(fields[12], "damage zone").map_err(|e| metadata_error(&self.path, index + 1, e))?,
+                            offset: parse_u64(fields[13], "damage offset").map_err(|e| metadata_error(&self.path, index + 1, e))?,
+                            version,
+                            commit_seq,
+                            reason: String::from_utf8(decode_hex(fields[14]).map_err(|e| metadata_error(&self.path, index + 1, e))?)
+                                .map_err(|e| metadata_error(&self.path, index + 1, e.to_string()))?,
+                        })
+                    } else {
+                        if fields[12] != "-" || fields[13] != "-" || fields[14] != "-" {
+                            return Err(metadata_error(&self.path, index + 1, "non-damaged segment carries forensics"));
+                        }
+                        None
+                    };
+                    if state == SegmentState::Live && extent.is_none() {
+                        return Err(metadata_error(&self.path, index + 1, "live segment has no extent"));
+                    }
                     records.push(SegmentRecord {
                         key: decode_utf8(fields[1], "key").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                         version: parse_u64(fields[2], "version").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                         commit_seq: parse_u64(fields[3], "sequence").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                         request_id: decode_utf8(fields[4], "request id").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                         extent,
+                        state,
+                        damage,
                     });
                 }
                 Some("request") if fields.len() == 13 => {
                     let request_id = decode_utf8(fields[1], "request id").map_err(|e| metadata_error(&self.path, index + 1, e))?;
-                    let deleted = match fields[5] { "0" => false, "1" => true, _ => return Err(metadata_error(&self.path, index + 1, "invalid deleted flag")) };
+                    let state_token = fields[5];
+                    let deleted = state_token == "d";
+                    let damaged = state_token == "x";
+                    if state_token != "v" && !deleted && !damaged {
+                        return Err(metadata_error(&self.path, index + 1, "invalid request state"));
+                    }
+                    let damaged_flag = match fields[12] { "0" => false, "1" => true, _ => return Err(metadata_error(&self.path, index + 1, "invalid damaged flag")) };
+                    if damaged_flag != (deleted || damaged) {
+                        return Err(metadata_error(&self.path, index + 1, "request state and flag disagree"));
+                    }
                     let extent = decode_optional_extent(&fields[6..12]).map_err(|e| metadata_error(&self.path, index + 1, e))?;
                     requests.push((request_id, RequestOutcome {
                         key: decode_utf8(fields[2], "key").map_err(|e| metadata_error(&self.path, index + 1, e))?,
@@ -258,6 +349,7 @@ impl CheckpointStore {
                         commit_seq: parse_u64(fields[4], "sequence").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                         extent,
                         deleted,
+                        damaged,
                     }));
                 }
                 _ => return Err(metadata_error(&self.path, index + 1, "invalid checkpoint record")),
@@ -297,6 +389,8 @@ pub fn recover_catalog(root: &Path, device: &mut ZonedDevice, tolerate_truncated
     report.truncated_journal_tail = read.truncated_tail;
     let mut pending: HashMap<CommitSeq, PendingWrite> = HashMap::new();
     let mut relocation_moves: HashMap<CommitSeq, Vec<(String, Extent, Extent)>> = HashMap::new();
+    let mut takeover_moves: HashMap<CommitSeq, Vec<(String, Extent, Extent)>> = HashMap::new();
+    let mut takeover_damage: HashMap<CommitSeq, Vec<DamagedSegment>> = HashMap::new();
     for record in read.records {
         if record.seq() <= report.checkpoint_seq { continue; }
         match record {
@@ -318,6 +412,18 @@ pub fn recover_catalog(root: &Path, device: &mut ZonedDevice, tolerate_truncated
                 catalog.replay_relocations(seq, &moves)?;
                 report.replayed_relocations += 1;
             }
+            JournalRecord::TakeoverBegin { seq, .. } => {
+                takeover_moves.entry(seq).or_default();
+                takeover_damage.entry(seq).or_default();
+            }
+            JournalRecord::TakeoverMove { seq, key, old_extent, new_extent } => takeover_moves.entry(seq).or_default().push((key, old_extent, new_extent)),
+            JournalRecord::TakeoverDamage { seq, damaged } => takeover_damage.entry(seq).or_default().push(damaged),
+            JournalRecord::TakeoverCommit { seq, zone } => {
+                let moves = takeover_moves.remove(&seq).ok_or_else(|| Error::RecoveryConflict(format!("takeover {seq} has no begin")))?;
+                let damaged = takeover_damage.remove(&seq).unwrap_or_default();
+                catalog.replay_takeover(seq, zone, &moves, &damaged)?;
+                report.replayed_relocations += 1;
+            }
             JournalRecord::ZoneReset { zone, generation, .. } => {
                 let actual = device.report(zone)?.generation;
                 if actual < generation { return Err(Error::RecoveryConflict(format!("journal records reset generation {generation} for zone {zone}, device reports {actual}"))); }
@@ -326,7 +432,7 @@ pub fn recover_catalog(root: &Path, device: &mut ZonedDevice, tolerate_truncated
             JournalRecord::Checkpoint { .. } => {}
         }
     }
-    report.ignored_prepares = pending.len() + relocation_moves.len();
+    report.ignored_prepares = pending.len() + relocation_moves.len() + takeover_moves.len();
     validate_catalog_extents(device, &catalog, &mut report)?;
     Ok((catalog, report))
 }

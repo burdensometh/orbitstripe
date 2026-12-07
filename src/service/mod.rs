@@ -6,7 +6,8 @@ use crate::device::ZonedDevice;
 use crate::error::{Error, Result};
 use crate::reclaim::{self, ReclaimPolicy, ReclaimReport};
 use crate::recovery::{recover_catalog, CheckpointStore, Journal, JournalRecord, RecoveryReport};
-use crate::types::{AppendReceipt, DeviceGeometry, FaultPoint, ZoneReport, ZoneUsage};
+use crate::takeover::{self, TakeoverReport};
+use crate::types::{AppendReceipt, DeviceGeometry, Extent, FaultPoint, ZoneReport, ZoneUsage};
 use crate::verify::{self, VerifyReport};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,15 @@ impl Default for StoreConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamagedKeyStatus {
+    pub key: String,
+    pub version: u64,
+    pub zone: u32,
+    pub offset: u64,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct StoreStatus {
     pub root: PathBuf,
@@ -37,11 +47,13 @@ pub struct StoreStatus {
     pub mutation_epoch: u64,
     pub live_segments: usize,
     pub deleted_segments: usize,
+    pub damaged_segments: usize,
     pub logical_bytes: u64,
     pub physical_bytes: u64,
     pub dead_bytes: u64,
     pub zones: Vec<ZoneReport>,
     pub usage: Vec<(u32, ZoneUsage)>,
+    pub damaged_keys: Vec<DamagedKeyStatus>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -124,11 +136,26 @@ impl Store {
         Ok(frame.value)
     }
 
+    /// Locate the current extent of a live key.  Diagnostic helper used to
+    /// inject controlled media damage before the zone is reported offline.
+    pub fn locate(&self, key: &str) -> Result<Extent> {
+        self.catalog.lookup(key)?.extent.clone().ok_or_else(|| Error::SegmentNotFound(key.to_string()))
+    }
+
+    /// Diagnostic control: corrupt one payload byte inside the key's current
+    /// frame, modelling an unreadable segment on a zone that is about to be
+    /// marked offline.
+    pub fn damage_current_frame(&mut self, key: &str) -> Result<Extent> {
+        let extent = self.locate(key)?;
+        self.device.damage_extent(&extent)?;
+        Ok(extent)
+    }
+
     pub fn checkpoint(&mut self, fault: FaultPoint) -> Result<u64> {
         self.ensure_writable()?;
         if fault == FaultPoint::DuringCheckpoint {
             let path = self.root.join(".catalog.chk.new");
-            fs::write(path, b"ORBIT-CHECKPOINT|2\npartial")?;
+            fs::write(path, b"ORBIT-CHECKPOINT|3\npartial")?;
             return Err(Error::FaultInjected(fault.as_str().into()));
         }
         let checksum = CheckpointStore::new(&self.root).save(self.device.geometry(), &self.catalog)?;
@@ -151,13 +178,26 @@ impl Store {
     pub fn verify_clean(&mut self) -> Result<VerifyReport> { let report = self.verify()?; verify::require_clean(&report)?; Ok(report) }
 
     pub fn status(&self) -> StoreStatus {
-        let logical_bytes = self.catalog.records().map(|r| r.logical_len()).sum();
+        let logical_bytes = self.catalog.records().filter(|r| r.is_live()).map(|r| r.logical_len()).sum();
         let physical_bytes = self.catalog.zone_usage().values().map(|u| u.physical_bytes).sum();
         let dead_bytes = self.catalog.zone_usage().values().map(|u| u.dead_bytes).sum();
+        let mut damaged_keys: Vec<DamagedKeyStatus> = self.catalog.damaged_records().map(|record| {
+            let damage = record.damage.as_ref().expect("damaged record carries forensics");
+            DamagedKeyStatus {
+                key: record.key.clone(),
+                version: record.version,
+                zone: damage.zone,
+                offset: damage.offset,
+                reason: damage.reason.clone(),
+            }
+        }).collect();
+        damaged_keys.sort_by(|a, b| a.key.cmp(&b.key));
         StoreStatus {
             root: self.root.clone(), mode: self.mode, last_commit_seq: self.catalog.last_commit_seq(), mutation_epoch: self.catalog.mutation_epoch(),
-            live_segments: self.catalog.live_count(), deleted_segments: self.catalog.deleted_count(), logical_bytes, physical_bytes, dead_bytes,
+            live_segments: self.catalog.live_count(), deleted_segments: self.catalog.deleted_count(), damaged_segments: self.catalog.damaged_count(),
+            logical_bytes, physical_bytes, dead_bytes,
             zones: self.device.reports().to_vec(), usage: self.catalog.zone_usage().iter().map(|(z, u)| (*z, u.clone())).collect(),
+            damaged_keys,
         }
     }
 
@@ -198,6 +238,24 @@ impl Store {
     }
 
     pub fn mark_zone_offline(&mut self, zone: u32) -> Result<()> { self.ensure_writable()?; self.device.mark_offline(zone) }
+
+    /// Run the offline takeover flow against a zone already reported offline:
+    /// relocate every still-readable current segment and reclassify every
+    /// unreadable one as damaged, in a single journaled transaction.
+    pub fn take_over_offline_zone(&mut self, zone: u32) -> Result<TakeoverReport> { self.take_over_offline_zone_with_fault(zone, FaultPoint::None) }
+    pub fn take_over_offline_zone_with_fault(&mut self, zone: u32, fault: FaultPoint) -> Result<TakeoverReport> {
+        self.ensure_writable()?;
+        takeover::take_over_offline_zone(&mut self.device, &mut self.catalog, &mut self.journal, zone, fault)
+    }
+
+    /// Convenience entry point modelling the full operator sequence: the device
+    /// first reports the zone offline (blocking all new writes into it), then
+    /// takeover relocates readable data and quarantines unreadable keys.
+    pub fn quarantine_zone(&mut self, zone: u32) -> Result<TakeoverReport> {
+        self.ensure_writable()?;
+        self.device.mark_offline(zone)?;
+        takeover::take_over_offline_zone(&mut self.device, &mut self.catalog, &mut self.journal, zone, FaultPoint::None)
+    }
 
     fn ensure_writable(&self) -> Result<()> {
         if self.mode != OpenMode::ReadWrite { Err(Error::ReadOnly(format!("open mode is {:?}", self.mode))) } else { Ok(()) }

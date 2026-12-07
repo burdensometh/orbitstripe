@@ -1,7 +1,7 @@
 //! Authoritative logical-key catalog and per-zone accounting.
 
 use crate::error::{Error, Result};
-use crate::types::{AppendReceipt, CommitSeq, Extent, SegmentRecord, ZoneId, ZoneUsage};
+use crate::types::{AppendReceipt, CommitSeq, Extent, SegmentDamage, SegmentRecord, SegmentState, ZoneId, ZoneUsage};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,12 +11,25 @@ pub struct RequestOutcome {
     pub commit_seq: CommitSeq,
     pub extent: Option<Extent>,
     pub deleted: bool,
+    pub damaged: bool,
 }
 
 impl RequestOutcome {
     pub fn receipt(&self, duplicate: bool) -> AppendReceipt {
         AppendReceipt { key: self.key.clone(), version: self.version, commit_seq: self.commit_seq, extent: self.extent.clone(), duplicate }
     }
+}
+
+/// A current segment that could not be read during offline takeover.  The
+/// catalog reclassifies the key as damaged and retains the failed extent for
+/// forensics instead of pointing any reader at stale bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamagedSegment {
+    pub key: String,
+    pub version: u64,
+    pub commit_seq: CommitSeq,
+    pub request_id: String,
+    pub damage: SegmentDamage,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,6 +72,20 @@ impl Catalog {
             if zone >= zone_count { return Err(Error::RecoveryConflict(format!("checkpoint references zone {zone}"))); }
             catalog.zone_usage.insert(zone, usage);
         }
+        for record in catalog.records.values() {
+            match record.state {
+                SegmentState::Live if record.extent.is_none() || record.damage.is_some() => {
+                    return Err(Error::RecoveryConflict(format!("checkpoint segment {} is live without an extent", record.key)));
+                }
+                SegmentState::Deleted if record.extent.is_some() || record.damage.is_some() => {
+                    return Err(Error::RecoveryConflict(format!("checkpoint segment {} is deleted but retains an extent", record.key)));
+                }
+                SegmentState::Damaged if record.extent.is_some() || record.damage.is_none() => {
+                    return Err(Error::RecoveryConflict(format!("checkpoint segment {} is damaged without forensics", record.key)));
+                }
+                _ => {}
+            }
+        }
         catalog.validate()?;
         Ok(catalog)
     }
@@ -80,13 +107,19 @@ impl Catalog {
     pub fn mutation_epoch(&self) -> u64 { self.mutation_epoch }
     pub fn records(&self) -> impl Iterator<Item = &SegmentRecord> { self.records.values() }
     pub fn record_count(&self) -> usize { self.records.len() }
-    pub fn live_count(&self) -> usize { self.records.values().filter(|r| !r.is_deleted()).count() }
+    pub fn live_count(&self) -> usize { self.records.values().filter(|r| r.is_live()).count() }
     pub fn deleted_count(&self) -> usize { self.records.values().filter(|r| r.is_deleted()).count() }
+    pub fn damaged_count(&self) -> usize { self.records.values().filter(|r| r.is_damaged()).count() }
+    pub fn damaged_records(&self) -> impl Iterator<Item = &SegmentRecord> { self.records.values().filter(|r| r.is_damaged()) }
     pub fn zone_usage(&self) -> &BTreeMap<ZoneId, ZoneUsage> { &self.zone_usage }
 
     pub fn lookup(&self, key: &str) -> Result<&SegmentRecord> {
         let record = self.records.get(key).ok_or_else(|| Error::SegmentNotFound(key.to_string()))?;
         if record.is_deleted() { return Err(Error::DeletedSegment(key.to_string())); }
+        if record.is_damaged() {
+            let reason = record.damage.as_ref().map(|d| d.reason.clone()).unwrap_or_else(|| "no readable current copy".into());
+            return Err(Error::SegmentDamaged { key: key.to_string(), reason });
+        }
         Ok(record)
     }
 
@@ -103,9 +136,9 @@ impl Catalog {
         let previous = self.records.get(&key).and_then(|r| r.extent.clone());
         if let Some(previous) = previous.as_ref() { self.mark_dead(previous); }
         self.mark_live(&extent);
-        let record = SegmentRecord { key: key.clone(), version, commit_seq, extent: Some(extent.clone()), request_id: request_id.clone() };
+        let record = SegmentRecord { key: key.clone(), version, commit_seq, extent: Some(extent.clone()), request_id: request_id.clone(), state: SegmentState::Live, damage: None };
         self.records.insert(key.clone(), record);
-        let outcome = RequestOutcome { key: key.clone(), version, commit_seq, extent: Some(extent.clone()), deleted: false };
+        let outcome = RequestOutcome { key: key.clone(), version, commit_seq, extent: Some(extent.clone()), deleted: false, damaged: false };
         self.requests.insert(request_id, outcome);
         self.advance(commit_seq)?;
         Ok(AppendReceipt { key, version, commit_seq, extent: Some(extent), duplicate: false })
@@ -118,8 +151,8 @@ impl Catalog {
         self.account_unreferenced(tombstone);
         let previous = self.records.get(&key).and_then(|r| r.extent.clone());
         if let Some(previous) = previous.as_ref() { self.mark_dead(previous); }
-        self.records.insert(key.clone(), SegmentRecord { key: key.clone(), version, commit_seq, extent: None, request_id: request_id.clone() });
-        self.requests.insert(request_id, RequestOutcome { key: key.clone(), version, commit_seq, extent: None, deleted: true });
+        self.records.insert(key.clone(), SegmentRecord { key: key.clone(), version, commit_seq, extent: None, request_id: request_id.clone(), state: SegmentState::Deleted, damage: None });
+        self.requests.insert(request_id, RequestOutcome { key: key.clone(), version, commit_seq, extent: None, deleted: true, damaged: false });
         self.advance(commit_seq)?;
         Ok(AppendReceipt { key, version, commit_seq, extent: None, duplicate: false })
     }
@@ -175,6 +208,85 @@ impl Catalog {
         self.commit_relocations(commit_seq, moves)
     }
 
+    /// Publish one offline takeover transaction atomically: readable segments
+    /// swap to their relocated extents and unreadable segments are reclassified
+    /// as damaged.  Afterward no current record points into the failed zone, so
+    /// no stale frame from that zone can be read as the key's current value.
+    pub fn commit_takeover(
+        &mut self,
+        commit_seq: CommitSeq,
+        zone: ZoneId,
+        moves: &[(String, Extent, Extent)],
+        damaged: &[DamagedSegment],
+    ) -> Result<()> {
+        if commit_seq <= self.last_commit_seq {
+            return Err(Error::RecoveryConflict(format!("takeover commit {commit_seq} is not newer than {}", self.last_commit_seq)));
+        }
+        let mut touched: HashMap<&str, ()> = HashMap::new();
+        for (key, expected_old, _) in moves {
+            if touched.insert(key.as_str(), ()).is_some() { return Err(Error::RecoveryConflict(format!("takeover touches {key} twice"))); }
+            let current = self.lookup(key)?;
+            if current.extent.as_ref() != Some(expected_old) {
+                return Err(Error::RecoveryConflict(format!("segment {key} changed during offline takeover")));
+            }
+            if expected_old.zone != zone { return Err(Error::RecoveryConflict(format!("segment {key} extent is not inside failed zone {zone}"))); }
+        }
+        for item in damaged {
+            if touched.insert(item.key.as_str(), ()).is_some() { return Err(Error::RecoveryConflict(format!("takeover touches {} twice", item.key))); }
+            let current = self.lookup(&item.key)?;
+            let extent = current.extent.as_ref().ok_or_else(|| Error::RecoveryConflict(format!("damaged segment {} has no extent", item.key)))?;
+            if extent.zone != zone || extent.offset != item.damage.offset || current.version != item.version {
+                return Err(Error::RecoveryConflict(format!("damaged segment {} does not match its catalog extent", item.key)));
+            }
+        }
+        for (key, old_extent, new_extent) in moves {
+            self.account_physical(new_extent);
+            self.mark_dead(old_extent);
+            self.mark_live(new_extent);
+            let current = self.records.get_mut(key).unwrap();
+            current.extent = Some(new_extent.clone());
+            current.commit_seq = commit_seq;
+            debug_assert!(current.is_live());
+        }
+        for item in damaged {
+            let old = {
+                let current = self.records.get_mut(&item.key).unwrap();
+                let old = current.extent.take().unwrap();
+                current.state = SegmentState::Damaged;
+                current.damage = Some(item.damage.clone());
+                current.commit_seq = commit_seq;
+                old
+            };
+            self.mark_dead(&old);
+            self.requests.insert(item.request_id.clone(), RequestOutcome {
+                key: item.key.clone(),
+                version: item.version,
+                commit_seq,
+                extent: None,
+                deleted: false,
+                damaged: true,
+            });
+        }
+        self.advance(commit_seq)
+    }
+
+    pub fn replay_takeover(
+        &mut self,
+        commit_seq: CommitSeq,
+        zone: ZoneId,
+        moves: &[(String, Extent, Extent)],
+        damaged: &[DamagedSegment],
+    ) -> Result<()> {
+        if commit_seq <= self.last_commit_seq {
+            let already_moved = moves.iter().all(|(key, _, new)| self.records.get(key).and_then(|r| r.extent.as_ref()) == Some(new));
+            let already_damaged = damaged.iter().all(|item| {
+                self.records.get(&item.key).map(|r| r.is_damaged() && r.damage.as_ref().map(|d| d.offset) == Some(item.damage.offset)).unwrap_or(false)
+            });
+            return if already_moved && already_damaged { Ok(()) } else { Err(Error::RecoveryConflict(format!("partial takeover replay at {commit_seq}"))) };
+        }
+        self.commit_takeover(commit_seq, zone, moves, damaged)
+    }
+
     pub fn forget_zone_after_reset(&mut self, zone: ZoneId) -> Result<()> {
         if self.records.values().any(|record| record.extent.as_ref().map(|e| e.zone == zone).unwrap_or(false)) {
             return Err(Error::InvalidState(format!("zone {zone} is still referenced by live segments")));
@@ -185,7 +297,7 @@ impl Catalog {
     }
 
     pub fn live_in_zone(&self, zone: ZoneId) -> Vec<SegmentRecord> {
-        self.records.values().filter(|record| record.extent.as_ref().map(|e| e.zone == zone).unwrap_or(false)).cloned().collect()
+        self.records.values().filter(|record| record.is_live() && record.extent.as_ref().map(|e| e.zone == zone).unwrap_or(false)).cloned().collect()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -194,9 +306,20 @@ impl Catalog {
             if key != &record.key { return Err(Error::InvalidState("catalog key differs from record key".into())); }
             if record.commit_seq > self.last_commit_seq { return Err(Error::InvalidState(format!("record {key} is ahead of catalog sequence"))); }
             if record.request_id.is_empty() { return Err(Error::InvalidState(format!("record {key} has empty request id"))); }
-            if let Some(extent) = &record.extent {
-                let identity = (extent.zone, extent.offset, extent.generation);
-                if let Some(other) = seen_extent.insert(identity, key) { return Err(Error::InvalidState(format!("segments {other} and {key} share an extent"))); }
+            match record.state {
+                SegmentState::Live => {
+                    let extent = record.extent.as_ref().ok_or_else(|| Error::InvalidState(format!("live record {key} has no extent")))?;
+                    if record.damage.is_some() { return Err(Error::InvalidState(format!("live record {key} carries damage forensics"))); }
+                    let identity = (extent.zone, extent.offset, extent.generation);
+                    if let Some(other) = seen_extent.insert(identity, key) { return Err(Error::InvalidState(format!("segments {other} and {key} share an extent"))); }
+                }
+                SegmentState::Deleted => {
+                    if record.extent.is_some() || record.damage.is_some() { return Err(Error::InvalidState(format!("deleted record {key} retains extent data"))); }
+                }
+                SegmentState::Damaged => {
+                    if record.extent.is_some() { return Err(Error::InvalidState(format!("damaged record {key} still references an extent"))); }
+                    if record.damage.is_none() { return Err(Error::InvalidState(format!("damaged record {key} has no forensics"))); }
+                }
             }
         }
         for (request_id, outcome) in &self.requests {
