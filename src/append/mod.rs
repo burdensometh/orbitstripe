@@ -50,7 +50,12 @@ impl<'a> AppendCoordinator<'a> {
     }
 
     pub fn append_relocated(&mut self, source: &Frame, relocation_seq: u64, request_id: String, excluded_zone: ZoneId, fault: FaultPoint) -> Result<crate::types::Extent> {
-        let frame = Frame { kind: FrameKind::Relocated, commit_seq: relocation_seq, version: source.version, key: source.key.clone(), value: source.value.clone(), request_id };
+        // Tombstones keep their tombstone identity when relocated: the version
+        // they carry is the durable record of which older versions are deleted.
+        // Data copies are marked relocated so recovery never mistakes them for
+        // a fresh foreground write.
+        let kind = match source.kind { FrameKind::Tombstone => FrameKind::Tombstone, _ => FrameKind::Relocated };
+        let frame = Frame { kind, commit_seq: relocation_seq, version: source.version, key: source.key.clone(), value: source.value.clone(), request_id };
         let needed = self.device.frame_physical_len(&frame)?;
         let target = self.select_zone(needed, Some(excluded_zone), true)?;
         let result = self.device.append(target, &frame, fault)?;

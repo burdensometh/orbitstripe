@@ -184,7 +184,8 @@ impl CheckpointStore {
         }
         for record in snapshot.records {
             let extent = record.extent.as_ref().map(encode_extent).unwrap_or_else(|| "-|-|-|-|-|-".into());
-            body.push_str(&format!("segment|{}|{}|{}|{}|{}\n", encode_hex(record.key.as_bytes()), record.version, record.commit_seq, encode_hex(record.request_id.as_bytes()), extent));
+            let tombstone = record.tombstone.as_ref().map(encode_extent).unwrap_or_else(|| "-|-|-|-|-|-".into());
+            body.push_str(&format!("segment|{}|{}|{}|{}|{}|{}|{}\n", encode_hex(record.key.as_bytes()), record.version, record.commit_seq, encode_hex(record.request_id.as_bytes()), extent, tombstone, if record.is_deleted() { "d" } else { "v" }));
         }
         for (request, outcome) in snapshot.requests {
             let extent = outcome.extent.as_ref().map(encode_extent).unwrap_or_else(|| "-|-|-|-|-|-".into());
@@ -238,14 +239,20 @@ impl CheckpointStore {
                         live_segments: parse_u64(fields[6], "live segments").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                     }
                 )),
-                Some("segment") if fields.len() == 11 => {
+                Some("segment") if fields.len() == 18 => {
                     let extent = decode_optional_extent(&fields[5..11]).map_err(|e| metadata_error(&self.path, index + 1, e))?;
+                    let tombstone = decode_optional_extent(&fields[11..17]).map_err(|e| metadata_error(&self.path, index + 1, e))?;
+                    let deleted = match fields[17] { "0" | "v" => false, "1" | "d" => true, _ => return Err(metadata_error(&self.path, index + 1, "invalid deleted flag")) };
+                    if deleted != tombstone.is_some() || (deleted && extent.is_some()) {
+                        return Err(metadata_error(&self.path, index + 1, "segment deletion flag disagrees with tombstone extent"));
+                    }
                     records.push(SegmentRecord {
                         key: decode_utf8(fields[1], "key").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                         version: parse_u64(fields[2], "version").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                         commit_seq: parse_u64(fields[3], "sequence").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                         request_id: decode_utf8(fields[4], "request id").map_err(|e| metadata_error(&self.path, index + 1, e))?,
                         extent,
+                        tombstone,
                     });
                 }
                 Some("request") if fields.len() == 13 => {
@@ -334,16 +341,21 @@ pub fn recover_catalog(root: &Path, device: &mut ZonedDevice, tolerate_truncated
 fn validate_catalog_extents(device: &mut ZonedDevice, catalog: &Catalog, report: &mut RecoveryReport) -> Result<()> {
     let mut referenced = BTreeMap::new();
     for record in catalog.records() {
-        if let Some(extent) = &record.extent { referenced.insert((extent.zone, extent.offset, extent.generation), record.key.clone()); }
+        for extent in record.referenced_extents() {
+            referenced.insert((extent.zone, extent.offset, extent.generation), record.key.clone());
+        }
     }
     for scan in device.scan_all(true)? {
         for scanned in scan.frames {
             report.device_frames_checked += 1;
             let identity = (scanned.extent.zone, scanned.extent.offset, scanned.extent.generation);
             if let Some(key) = referenced.get(&identity) {
-                let current = catalog.lookup(key)?;
+                let current = catalog.lookup_any(key).ok_or_else(|| Error::RecoveryConflict(format!("catalog extent references unknown key {key}")))?;
                 if scanned.frame.key != *key || scanned.frame.version != current.version {
                     return Err(Error::RecoveryConflict(format!("catalog extent for {key} points to frame {} version {}", scanned.frame.key, scanned.frame.version)));
+                }
+                if current.is_deleted() && scanned.frame.kind != FrameKind::Tombstone {
+                    return Err(Error::RecoveryConflict(format!("catalog deletion proof for {key} points to a non-tombstone frame")));
                 }
             } else { report.orphan_frames += 1; }
         }

@@ -70,7 +70,10 @@ pub fn verify(device: &mut ZonedDevice, catalog: &Catalog) -> Result<VerifyRepor
     report.reconstructed = rebuild_records(&all);
     let mut referenced = HashMap::new();
     for record in catalog.records() {
-        if let Some(extent) = &record.extent {
+        // A deleted record's durable proof is its tombstone frame; it must be
+        // present on the device and carried in the live accounting exactly like
+        // a value extent, or the deletion could be silently lost.
+        for extent in record.referenced_extents() {
             report.live_records_checked += 1;
             let identity = (extent.zone, extent.offset, extent.generation);
             referenced.insert(identity, record.key.clone());
@@ -78,6 +81,7 @@ pub fn verify(device: &mut ZonedDevice, catalog: &Catalog) -> Result<VerifyRepor
                 None => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "MISSING_LIVE_FRAME", message: "catalog extent was not found in the device scan".into(), zone: Some(extent.zone), key: Some(record.key.clone()) }),
                 Some(scanned) if scanned.frame.key != record.key || scanned.frame.version != record.version => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "CATALOG_FRAME_MISMATCH", message: format!("catalog version {} points to frame {} version {}", record.version, scanned.frame.key, scanned.frame.version), zone: Some(extent.zone), key: Some(record.key.clone()) }),
                 Some(scanned) if scanned.frame.payload_checksum() != extent.checksum => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "CATALOG_CHECKSUM_MISMATCH", message: "catalog checksum differs from frame".into(), zone: Some(extent.zone), key: Some(record.key.clone()) }),
+                Some(scanned) if record.is_deleted() && scanned.frame.kind != FrameKind::Tombstone => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "DELETION_PROOF_NOT_TOMBSTONE", message: "deleted record points at a non-tombstone frame".into(), zone: Some(extent.zone), key: Some(record.key.clone()) }),
                 Some(_) => {
                     let usage = report.calculated_usage.entry(extent.zone).or_default();
                     usage.live_bytes = usage.live_bytes.saturating_add(extent.physical_len);
@@ -87,9 +91,8 @@ pub fn verify(device: &mut ZonedDevice, catalog: &Catalog) -> Result<VerifyRepor
         }
         match report.reconstructed.get(&record.key) {
             Some(rebuilt) if rebuilt.version == record.version && rebuilt.commit_seq == record.commit_seq => {}
-            Some(rebuilt) => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "VERSION_AUTHORITY_DIVERGED", message: format!("catalog is v{}@{}, scan selects v{}@{}", record.version, record.commit_seq, rebuilt.version, rebuilt.commit_seq), zone: record.extent.as_ref().map(|e| e.zone), key: Some(record.key.clone()) }),
-            None if record.is_deleted() => {}
-            None => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "REBUILD_MISSING_KEY", message: "independent rebuild did not find current key".into(), zone: record.extent.as_ref().map(|e| e.zone), key: Some(record.key.clone()) }),
+            Some(rebuilt) => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "VERSION_AUTHORITY_DIVERGED", message: format!("catalog is v{}@{}, scan selects v{}@{}", record.version, record.commit_seq, rebuilt.version, rebuilt.commit_seq), zone: record.proof_extent().map(|e| e.zone), key: Some(record.key.clone()) }),
+            None => report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "REBUILD_MISSING_KEY", message: "independent rebuild did not find current key".into(), zone: record.proof_extent().map(|e| e.zone), key: Some(record.key.clone()) }),
         }
     }
     for scanned in &all {
@@ -122,7 +125,23 @@ pub fn rebuild_records(frames: &[ScannedFrame]) -> BTreeMap<String, RebuiltRecor
             extent: if frame.kind == FrameKind::Tombstone { None } else { Some(scanned.extent.clone()) },
         };
         let replace = rebuilt.get(&frame.key).map(|current: &RebuiltRecord| {
-            (candidate.version, candidate.commit_seq) > (current.version, current.commit_seq)
+            // The rebuild selects the newest logical fact, never merely the
+            // newest bytes on disk.  A tombstone at version v deletes every
+            // value with version <= v even if those values sit in a later
+            // generation or carry a larger commit sequence.  Relocated copies
+            // keep the original version, so this ordering is stable across
+            // zone reset and reclamation.
+            let current_deleted = current.extent.is_none();
+            let candidate_deleted = candidate.extent.is_none();
+            if candidate_deleted != current_deleted {
+                if candidate_deleted {
+                    candidate.version >= current.version
+                } else {
+                    candidate.version > current.version
+                }
+            } else {
+                (candidate.version, candidate.commit_seq) > (current.version, current.commit_seq)
+            }
         }).unwrap_or(true);
         if replace { rebuilt.insert(frame.key.clone(), candidate); }
     }
@@ -153,9 +172,10 @@ pub fn compare_catalog_rebuild(catalog: &Catalog, rebuilt: &BTreeMap<String, Reb
 }
 
 pub fn validate_record_bytes(device: &mut ZonedDevice, record: &SegmentRecord) -> Result<()> {
-    let extent = record.extent.as_ref().ok_or_else(|| Error::DeletedSegment(record.key.clone()))?;
+    let extent = record.proof_extent().ok_or_else(|| Error::InvalidState(format!("record {} has no durable proof extent", record.key)))?;
     let frame = device.read_frame(extent)?;
-    if frame.key != record.key || frame.version != record.version || frame.commit_seq > record.commit_seq {
+    let kind_matches = if record.is_deleted() { frame.kind == FrameKind::Tombstone } else { frame.kind != FrameKind::Tombstone };
+    if frame.key != record.key || frame.version != record.version || !kind_matches || frame.commit_seq > record.commit_seq {
         return Err(Error::InvalidState(format!("frame identity does not match catalog for {}", record.key)));
     }
     Ok(())

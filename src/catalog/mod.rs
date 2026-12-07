@@ -100,10 +100,12 @@ impl Catalog {
         self.ensure_new_request(&request_id, &key)?;
         self.ensure_monotonic(&key, version, commit_seq)?;
         self.account_physical(&extent);
-        let previous = self.records.get(&key).and_then(|r| r.extent.clone());
-        if let Some(previous) = previous.as_ref() { self.mark_dead(previous); }
+        // A newer value supersedes both the previous value and the tombstone
+        // that had been proving the deletion; older bytes become reclaimable,
+        // but the newer version is what the independent rebuild selects.
+        for previous in self.previous_proofs(&key) { self.mark_dead(&previous); }
         self.mark_live(&extent);
-        let record = SegmentRecord { key: key.clone(), version, commit_seq, extent: Some(extent.clone()), request_id: request_id.clone() };
+        let record = SegmentRecord { key: key.clone(), version, commit_seq, extent: Some(extent.clone()), request_id: request_id.clone(), tombstone: None };
         self.records.insert(key.clone(), record);
         let outcome = RequestOutcome { key: key.clone(), version, commit_seq, extent: Some(extent.clone()), deleted: false };
         self.requests.insert(request_id, outcome);
@@ -115,13 +117,20 @@ impl Catalog {
         self.ensure_new_request(&request_id, &key)?;
         self.ensure_monotonic(&key, version, commit_seq)?;
         self.account_physical(tombstone);
-        self.account_unreferenced(tombstone);
-        let previous = self.records.get(&key).and_then(|r| r.extent.clone());
-        if let Some(previous) = previous.as_ref() { self.mark_dead(previous); }
-        self.records.insert(key.clone(), SegmentRecord { key: key.clone(), version, commit_seq, extent: None, request_id: request_id.clone() });
+        // The tombstone stays referenced for as long as the key remains
+        // deleted.  Losing its bytes (for example by resetting its zone) would
+        // let an independent scan select an older data version, so it is live
+        // accounting, not dead space.
+        self.mark_live(tombstone);
+        for previous in self.previous_proofs(&key) { self.mark_dead(&previous); }
+        self.records.insert(key.clone(), SegmentRecord { key: key.clone(), version, commit_seq, extent: None, request_id: request_id.clone(), tombstone: Some(tombstone.clone()) });
         self.requests.insert(request_id, RequestOutcome { key: key.clone(), version, commit_seq, extent: None, deleted: true });
         self.advance(commit_seq)?;
         Ok(AppendReceipt { key, version, commit_seq, extent: None, duplicate: false })
+    }
+
+    fn previous_proofs(&self, key: &str) -> Vec<Extent> {
+        self.records.get(key).map(|record| record.referenced_extents().cloned().collect()).unwrap_or_default()
     }
 
     pub fn replay_data(&mut self, key: String, version: u64, commit_seq: CommitSeq, request_id: String, extent: Extent) -> Result<()> {
@@ -153,15 +162,16 @@ impl Catalog {
     pub fn commit_relocations(&mut self, commit_seq: CommitSeq, moves: &[(String, Extent, Extent)]) -> Result<()> {
         if commit_seq <= self.last_commit_seq { return Err(Error::RecoveryConflict(format!("relocation commit {commit_seq} is not newer than {}", self.last_commit_seq))); }
         for (key, expected_old, _) in moves {
-            let current = self.lookup(key)?;
-            if current.extent.as_ref() != Some(expected_old) { return Err(Error::RecoveryConflict(format!("segment {key} changed during relocation"))); }
+            let current = self.records.get(key).ok_or_else(|| Error::SegmentNotFound(key.clone()))?;
+            if current.proof_extent() != Some(expected_old) { return Err(Error::RecoveryConflict(format!("segment {key} changed during relocation"))); }
         }
         for (key, old_extent, new_extent) in moves {
             self.account_physical(new_extent);
-            self.mark_dead(old_extent);
             self.mark_live(new_extent);
+            self.mark_dead(old_extent);
             let current = self.records.get_mut(key).unwrap();
-            current.extent = Some(new_extent.clone());
+            if let Some(extent) = current.extent.as_mut() { *extent = new_extent.clone(); }
+            else { current.tombstone = Some(new_extent.clone()); }
             current.commit_seq = commit_seq;
         }
         self.advance(commit_seq)
@@ -169,23 +179,24 @@ impl Catalog {
 
     pub fn replay_relocations(&mut self, commit_seq: CommitSeq, moves: &[(String, Extent, Extent)]) -> Result<()> {
         if commit_seq <= self.last_commit_seq {
-            let already = moves.iter().all(|(key, _, new)| self.records.get(key).and_then(|r| r.extent.as_ref()) == Some(new));
+            let already = moves.iter().all(|(key, _, new)| self.records.get(key).and_then(|r| r.proof_extent()) == Some(new));
             return if already { Ok(()) } else { Err(Error::RecoveryConflict(format!("partial relocation replay at {commit_seq}"))) };
         }
         self.commit_relocations(commit_seq, moves)
     }
 
     pub fn forget_zone_after_reset(&mut self, zone: ZoneId) -> Result<()> {
-        if self.records.values().any(|record| record.extent.as_ref().map(|e| e.zone == zone).unwrap_or(false)) {
-            return Err(Error::InvalidState(format!("zone {zone} is still referenced by live segments")));
+        if self.records.values().any(|record| record.referenced_extents().any(|extent| extent.zone == zone)) {
+            return Err(Error::InvalidState(format!("zone {zone} is still referenced by live segments or tombstones")));
         }
         self.zone_usage.insert(zone, ZoneUsage::default());
         self.mutation_epoch = self.mutation_epoch.saturating_add(1);
         Ok(())
     }
 
+    /// Records whose authoritative frame (value or tombstone proof) lives in `zone`.
     pub fn live_in_zone(&self, zone: ZoneId) -> Vec<SegmentRecord> {
-        self.records.values().filter(|record| record.extent.as_ref().map(|e| e.zone == zone).unwrap_or(false)).cloned().collect()
+        self.records.values().filter(|record| record.proof_extent().map(|e| e.zone == zone).unwrap_or(false)).cloned().collect()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -194,7 +205,10 @@ impl Catalog {
             if key != &record.key { return Err(Error::InvalidState("catalog key differs from record key".into())); }
             if record.commit_seq > self.last_commit_seq { return Err(Error::InvalidState(format!("record {key} is ahead of catalog sequence"))); }
             if record.request_id.is_empty() { return Err(Error::InvalidState(format!("record {key} has empty request id"))); }
-            if let Some(extent) = &record.extent {
+            if record.extent.is_some() && record.tombstone.is_some() {
+                return Err(Error::InvalidState(format!("record {key} carries both a value and a tombstone")));
+            }
+            for extent in record.referenced_extents() {
                 let identity = (extent.zone, extent.offset, extent.generation);
                 if let Some(other) = seen_extent.insert(identity, key) { return Err(Error::InvalidState(format!("segments {other} and {key} share an extent"))); }
             }
@@ -241,11 +255,6 @@ impl Catalog {
         let usage = self.zone_usage.entry(extent.zone).or_default();
         usage.live_bytes = usage.live_bytes.saturating_add(extent.physical_len);
         usage.live_segments = usage.live_segments.saturating_add(1);
-    }
-
-    fn account_unreferenced(&mut self, extent: &Extent) {
-        let usage = self.zone_usage.entry(extent.zone).or_default();
-        usage.dead_bytes = usage.dead_bytes.saturating_add(extent.physical_len);
     }
 
     fn mark_dead(&mut self, extent: &Extent) {

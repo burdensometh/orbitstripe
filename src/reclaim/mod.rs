@@ -5,7 +5,7 @@ use crate::catalog::Catalog;
 use crate::device::ZonedDevice;
 use crate::error::{Error, Result};
 use crate::recovery::{Journal, JournalRecord};
-use crate::types::{FaultPoint, ZoneId, ZoneState};
+use crate::types::{FaultPoint, FrameKind, ZoneId, ZoneState};
 
 #[derive(Clone, Debug)]
 pub struct ReclaimPolicy {
@@ -64,6 +64,9 @@ pub fn reclaim_zone(device: &mut ZonedDevice, catalog: &mut Catalog, journal: &m
     if matches!(victim_report.state, ZoneState::Empty | ZoneState::Open | ZoneState::Offline) {
         return Err(Error::ReclaimUnavailable(format!("zone {victim} is {}", victim_report.state)));
     }
+    // Deleted segments are part of the live set here: their tombstone frames
+    // are the only proof that older data versions must not be rebuilt, so they
+    // must be relocated (or otherwise kept) before the victim is reset.
     let live = catalog.live_in_zone(victim);
     let seq = catalog.next_commit_seq()?;
     journal.append(&JournalRecord::RelocateBegin { seq, victim })?;
@@ -71,9 +74,10 @@ pub fn reclaim_zone(device: &mut ZonedDevice, catalog: &mut Catalog, journal: &m
     let mut logical = 0u64;
     let mut physical = 0u64;
     for (index, record) in live.iter().enumerate() {
-        let old = record.extent.as_ref().ok_or_else(|| Error::InvalidState("live relocation record has no extent".into()))?.clone();
+        let old = record.proof_extent().ok_or_else(|| Error::InvalidState("live relocation record has no proof extent".into()))?.clone();
         let source = device.read_frame(&old)?;
         if source.key != record.key || source.version != record.version { return Err(Error::InvalidState(format!("victim frame disagrees with catalog for {}", record.key))); }
+        if record.is_deleted() && source.kind != FrameKind::Tombstone { return Err(Error::InvalidState(format!("deleted record {} does not point at a tombstone", record.key))); }
         let mut coordinator = AppendCoordinator { device, catalog, journal, policy: AppendPolicy { reserve_empty_zones: 0, close_open_zone_on_miss: true } };
         let request_id = format!("relocate:{seq}:{}", record.key);
         let move_fault = if fault == FaultPoint::AfterRelocateOne && index == 0 { FaultPoint::None } else { FaultPoint::None };

@@ -41,6 +41,21 @@ A prepare without commit is not readable. A commit after the last checkpoint is 
 
 Relocation writes `relocate-begin`, appends copies outside the victim, writes one `relocate-move` per copy, and then writes `relocate-commit`. Only after that durable boundary does the catalog swap all referenced extents as one operation. The victim is reset after no live record references it; `zone-reset` records the new generation. A stale extent can therefore never become valid merely because its byte offset is reused.
 
+## Tombstones are durable facts
+
+A deleted key is not "the absence of a record": older value frames remain on the device, and a scan that only selects the largest version would expose them again. A tombstone at logical version `v` therefore deletes every value whose version is `<= v`, and that verdict is persisted three ways:
+
+- the tombstone frame itself (kind `2`) carries the version, commit sequence, key, and request ID;
+- the catalog record for the key keeps the tombstone's extent (`tombstone`) instead of dropping it, and counts it as live bytes so relocation and verification know it must survive;
+- the independent rebuild orders `(version, kind)`: a tombstone wins over any value of the same or lower version even when the value sits in a later zone generation, and a value wins only at a strictly higher version.
+
+Consequences:
+
+- reclamation treats a tombstone as part of the live set of its zone. It is relocated before the victim is reset and keeps its tombstone identity; later compaction may fold it away only once no older version for the key exists on the device.
+- a zone reset may only be followed by `forget_zone_after_reset` when no value extent *and* no tombstone extent references that zone, so resetting a zone cannot erase a deletion proof.
+- recovery replays a relocated tombstone as a deletion and refuses a catalog whose deletion proof points at a non-tombstone frame.
+- a new write of a previously deleted key continues at the deletion's version + 1, so it supersedes the tombstone while the older value versions stay deleted.
+
 ## Zone metadata
 
 `zones.meta` begins `ORBIT-ZONES|2`, then geometry, one ordered record per zone, and a file checksum. States are `empty`, `open`, `closed`, `full`, and `offline`. `write_pointer` is zone-relative. `generation` starts at one and increases on reset; `reset_count` is diagnostic history.
@@ -48,4 +63,6 @@ Relocation writes `relocate-begin`, appends copies outside the victim, writes on
 ## Catalog checkpoint
 
 `catalog.chk` begins `ORBIT-CHECKPOINT|2`. It includes geometry, the last committed sequence, mutation epoch, zone accounting, current segment records, and idempotency outcomes. Hex encoding protects arbitrary UTF-8 delimiters without changing identity. The final checksum covers every previous line including newlines.
+
+A `segment` line is `segment|key|version|commit_seq|request_id|value_extent|tombstone_extent|flag`, where each extent is `zone|offset|physical_len|logical_len|checksum|generation` or six `-` fields when absent, and `flag` is `v` (value) or `d` (deleted). A deleted record must carry the tombstone extent so reopen can still relocate or verify its deletion proof; loading a checkpoint whose deleted record lacks one is a conflict rather than a silent loss.
 

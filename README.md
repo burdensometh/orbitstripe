@@ -4,7 +4,7 @@ OrbitStripe is a dependency-free Rust storage engine that models the rules a hos
 
 The baseline supports four end-to-end flows:
 
-- append and read logical segments, including idempotent request replay and durable tombstones;
+- append and read logical segments, including idempotent request replay and durable tombstones that survive reopen, scan, and zone reclamation;
 - enforce a maximum number of open zones and roll writes at the physical frontier;
 - relocate the live extents of a garbage-heavy zone, publish the new map, and reset the victim;
 - reopen from checkpoint plus journal, scan the device independently, and compare both authorities.
@@ -31,6 +31,8 @@ cargo run --offline -- verify /tmp/orbit-demo
 ```
 
 `put` and `delete` require a caller-supplied request ID. Repeating an already committed request returns the original extent without consuming more device space. Reusing it for a different operation is rejected.
+
+Deleting a key never merely forgets it: older value frames stay on the device, so the deletion is kept as a tombstone with its own version and extent. Reopening, the independent scanner, and reclamation all preserve that verdict — a reclaimed tombstone is relocated (never silently dropped) before its zone is reset, and a new write of the same key continues from the deletion's version rather than starting over.
 
 ## Persistent files
 

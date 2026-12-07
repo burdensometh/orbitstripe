@@ -91,13 +91,28 @@ pub struct SegmentRecord {
     pub key: String,
     pub version: u64,
     pub commit_seq: CommitSeq,
+    /// Location of the live value frame, when the segment currently holds a value.
     pub extent: Option<Extent>,
     pub request_id: String,
+    /// Location of the tombstone frame that proves the current deletion.
+    ///
+    /// A deleted segment keeps `version`/`commit_seq` at the deletion's
+    /// identity and records where the tombstone bytes live so recovery, the
+    /// independent scanner, and reclamation can all treat the deletion as a
+    /// durable fact.  Relocation may move this extent; it may never be dropped
+    /// while older data frames for the key still exist on the device.
+    pub tombstone: Option<Extent>,
 }
 
 impl SegmentRecord {
     pub fn is_deleted(&self) -> bool { self.extent.is_none() }
     pub fn logical_len(&self) -> u64 { self.extent.as_ref().map(|v| v.logical_len).unwrap_or(0) }
+    /// The frame that currently proves this record: a value extent or a tombstone.
+    pub fn proof_extent(&self) -> Option<&Extent> { self.extent.as_ref().or(self.tombstone.as_ref()) }
+    /// Every durable frame that must be kept alive for this record.
+    pub fn referenced_extents(&self) -> impl Iterator<Item = &Extent> {
+        self.extent.iter().chain(self.tombstone.iter())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
