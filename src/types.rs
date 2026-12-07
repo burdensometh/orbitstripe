@@ -93,11 +93,24 @@ pub struct SegmentRecord {
     pub commit_seq: CommitSeq,
     pub extent: Option<Extent>,
     pub request_id: String,
+    /// Checksum over the logical value bytes at this version, independent of
+    /// frame kind and physical location.  Two frames prove identical same-version
+    /// bytes only when this value matches.
+    pub logical_checksum: u64,
 }
 
 impl SegmentRecord {
     pub fn is_deleted(&self) -> bool { self.extent.is_none() }
     pub fn logical_len(&self) -> u64 { self.extent.as_ref().map(|v| v.logical_len).unwrap_or(0) }
+}
+
+/// Logical identity of a version's value bytes.  Frame kind (data versus
+/// relocation), commit sequence, and physical placement are deliberately
+/// excluded: a relocation carries the same logical bytes even though its frame
+/// payload checksum differs.  This is the sole evidence accepted when a repair
+/// claims a replica holds the same version's bytes.
+pub fn logical_checksum(key: &str, version: u64, value: &[u8]) -> u64 {
+    checksum_parts(&[version.to_le_bytes().as_slice(), key.as_bytes(), value])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

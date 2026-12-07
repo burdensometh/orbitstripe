@@ -37,10 +37,27 @@ pub enum ScanStop {
     TornTail { offset: u64, reason: String },
 }
 
+/// A frame whose header is trustworthy but whose bytes fail validation.  The
+/// declared physical length lets the scanner step past the damage and inspect
+/// the rest of the zone, distinguishing a single bad extent from a zone-wide
+/// failure (which surfaces as `ScanStop::TornTail` once the header itself is
+/// unreadable).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorruptFrameFinding {
+    pub zone: ZoneId,
+    pub offset: u64,
+    pub physical_len: u64,
+    pub reason: String,
+    /// Header-declared payload checksum when the header validated; this is the
+    /// checksum the catalog may still reference for the damaged extent.
+    pub declared_checksum: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneScan {
     pub zone: ZoneId,
     pub frames: Vec<ScannedFrame>,
+    pub corrupt: Vec<CorruptFrameFinding>,
     pub stop: ScanStop,
     pub observed_frontier: u64,
 }
@@ -207,6 +224,7 @@ impl ZonedDevice {
     pub fn scan_zone(&mut self, zone: ZoneId, tolerate_torn_tail: bool) -> Result<ZoneScan> {
         let report = self.report(zone)?.clone();
         let mut frames = Vec::new();
+        let mut corrupt = Vec::new();
         let mut offset = 0u64;
         while offset < report.write_pointer {
             let absolute = self.geometry.zone_base(zone)?.checked_add(offset).unwrap();
@@ -214,24 +232,25 @@ impl ZonedDevice {
             let mut header = [0u8; HEADER_LEN];
             if let Err(err) = self.file.read_exact(&mut header) {
                 let reason = format!("header read failed: {err}");
-                if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
+                if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, corrupt, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
                 return Err(Error::CorruptFrame { zone, offset, reason });
             }
             if header.iter().all(|v| *v == 0) {
-                return Ok(ZoneScan { zone, frames, stop: ScanStop::ZeroHeader, observed_frontier: offset });
+                return Ok(ZoneScan { zone, frames, corrupt, stop: ScanStop::ZeroHeader, observed_frontier: offset });
             }
             let physical_len = match header_physical_len(&header) {
                 Ok(value) if value >= HEADER_LEN as u64 && value <= report.write_pointer - offset => value,
                 Ok(value) => {
                     let reason = format!("declared frame length {value} leaves reported frontier {}", report.write_pointer);
-                    if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
+                    if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, corrupt, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
                     return Err(Error::CorruptFrame { zone, offset, reason });
                 }
                 Err(reason) => {
-                    if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
+                    if tolerate_torn_tail { return Ok(ZoneScan { zone, frames, corrupt, stop: ScanStop::TornTail { offset, reason }, observed_frontier: offset }); }
                     return Err(Error::CorruptFrame { zone, offset, reason });
                 }
             };
+            let declared_checksum = Some(u64::from_le_bytes(header[52..60].try_into().unwrap()));
             self.file.seek(SeekFrom::Start(absolute))?;
             let mut bytes = vec![0u8; physical_len as usize];
             self.file.read_exact(&mut bytes)?;
@@ -240,12 +259,19 @@ impl ZonedDevice {
                     let extent = Extent { zone, offset, physical_len, logical_len: frame.value.len() as u64, checksum: frame.payload_checksum(), generation: report.generation };
                     frames.push(ScannedFrame { extent, frame });
                 }
-                Err(err) if tolerate_torn_tail => return Ok(ZoneScan { zone, frames, stop: ScanStop::TornTail { offset, reason: err.to_string() }, observed_frontier: offset }),
+                // A valid header with damaged payload bytes is an isolated bad
+                // extent: record it and continue so the rest of the zone stays
+                // observable.  A torn tail (truncated last frame) still stops
+                // the scan at the write frontier.
+                Err(Error::ChecksumMismatch { .. }) | Err(Error::CorruptFrame { .. }) if tolerate_torn_tail => {
+                    corrupt.push(CorruptFrameFinding { zone, offset, physical_len, reason: err_reason(&bytes, zone, offset), declared_checksum });
+                }
+                Err(err) if tolerate_torn_tail => return Ok(ZoneScan { zone, frames, corrupt, stop: ScanStop::TornTail { offset, reason: err.to_string() }, observed_frontier: offset }),
                 Err(err) => return Err(err),
             }
             offset += physical_len;
         }
-        Ok(ZoneScan { zone, frames, stop: ScanStop::WritePointer, observed_frontier: offset })
+        Ok(ZoneScan { zone, frames, corrupt, stop: ScanStop::WritePointer, observed_frontier: offset })
     }
 
     pub fn scan_all(&mut self, tolerate_torn_tail: bool) -> Result<Vec<ZoneScan>> {
@@ -354,6 +380,15 @@ fn header_physical_len(header: &[u8; HEADER_LEN]) -> std::result::Result<u64, St
     let actual = checksum64(&header[..60]) as u32;
     if expected != actual { return Err("header checksum mismatch".into()); }
     Ok(u64::from_le_bytes(header[16..24].try_into().unwrap()))
+}
+
+/// Re-decode a frame solely to obtain a stable human-readable damage reason.
+/// Only called after a decode already failed inside a tolerant scan.
+fn err_reason(bytes: &[u8], zone: ZoneId, offset: u64) -> String {
+    match decode_frame(bytes, zone, offset) {
+        Err(err) => err.to_string(),
+        Ok(_) => "frame decoded on retry".into(),
+    }
 }
 
 fn read_zone_meta(path: &Path) -> Result<(DeviceGeometry, Vec<ZoneReport>)> {

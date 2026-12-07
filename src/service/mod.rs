@@ -6,6 +6,7 @@ use crate::device::ZonedDevice;
 use crate::error::{Error, Result};
 use crate::reclaim::{self, ReclaimPolicy, ReclaimReport};
 use crate::recovery::{recover_catalog, CheckpointStore, Journal, JournalRecord, RecoveryReport};
+use crate::repair::{self, DiagnosisReport, QuarantineReport, RepairReport};
 use crate::types::{AppendReceipt, DeviceGeometry, FaultPoint, ZoneReport, ZoneUsage};
 use crate::verify::{self, VerifyReport};
 use std::fs;
@@ -119,9 +120,44 @@ impl Store {
     pub fn get(&mut self, key: &str) -> Result<Vec<u8>> {
         let record = self.catalog.lookup(key)?.clone();
         let extent = record.extent.as_ref().unwrap();
-        let frame = self.device.read_frame(extent)?;
+        let frame = match self.device.read_frame(extent) {
+            Ok(frame) => frame,
+            Err(Error::ChecksumMismatch { .. }) => {
+                return Err(Error::ExtentCorrupt { key: key.to_string(), zone: extent.zone, offset: extent.offset, reason: "payload checksum mismatch".into() });
+            }
+            Err(Error::CorruptFrame { zone, offset, reason }) => {
+                return Err(Error::ExtentCorrupt { key: key.to_string(), zone, offset, reason });
+            }
+            Err(err) => return Err(err),
+        };
         if frame.key != key || frame.version != record.version { return Err(Error::InvalidState(format!("catalog/frame identity mismatch for {key}"))); }
         Ok(frame.value)
+    }
+
+    /// Read-only classification of the current damage: which keys are hit,
+    /// whether each is an isolated bad extent or a zone-wide failure, and
+    /// which keys have a proven same-version replica available.
+    pub fn diagnose(&mut self) -> Result<DiagnosisReport> { repair::diagnose(&mut self.device, &self.catalog) }
+
+    /// Freeze every key whose current extent is damaged and quarantine the
+    /// bad extents; zone-scope failures take the zone offline.  Idempotent.
+    pub fn quarantine_corruption(&mut self) -> Result<QuarantineReport> {
+        self.ensure_writable()?;
+        repair::quarantine_corruption(&mut self.device, &mut self.catalog, &mut self.journal)
+    }
+
+    /// Repair one frozen key, refusing anything that cannot prove the frozen
+    /// version's exact bytes.
+    pub fn repair_frozen_key(&mut self, key: &str) -> Result<RepairReport> {
+        self.ensure_writable()?;
+        repair::repair_frozen_key(&mut self.device, &mut self.catalog, &mut self.journal, key)
+    }
+
+    /// Repair every frozen key with a proven replica; keys without proof stay
+    /// frozen and are listed in the second return value.
+    pub fn repair_all_proven(&mut self) -> Result<(Vec<RepairReport>, Vec<String>)> {
+        self.ensure_writable()?;
+        repair::repair_all_proven(&mut self.device, &mut self.catalog, &mut self.journal)
     }
 
     pub fn checkpoint(&mut self, fault: FaultPoint) -> Result<u64> {
@@ -139,12 +175,27 @@ impl Store {
     pub fn reclaim(&mut self) -> Result<ReclaimReport> { self.reclaim_with_fault(FaultPoint::None) }
     pub fn reclaim_with_fault(&mut self, fault: FaultPoint) -> Result<ReclaimReport> {
         self.ensure_writable()?;
+        self.ensure_reclaim_safe(None)?;
         reclaim::reclaim_one(&mut self.device, &mut self.catalog, &mut self.journal, &self.config.reclaim_policy, fault)
     }
 
     pub fn reclaim_zone(&mut self, zone: u32, fault: FaultPoint) -> Result<ReclaimReport> {
         self.ensure_writable()?;
+        self.ensure_reclaim_safe(Some(zone))?;
         reclaim::reclaim_zone(&mut self.device, &mut self.catalog, &mut self.journal, zone, fault)
+    }
+
+    fn ensure_reclaim_safe(&self, zone: Option<u32>) -> Result<()> {
+        for frozen in self.catalog.frozen().values() {
+            match zone {
+                Some(zone) if frozen.bad_extent.zone != zone => {}
+                _ => return Err(Error::KeyFrozen(frozen.key.clone())),
+            }
+        }
+        if let Some(zone) = zone {
+            if self.catalog.is_zone_quarantined(zone) { return Err(Error::ZoneQuarantined { zone, reason: "reclaim refused".into() }); }
+        }
+        Ok(())
     }
 
     pub fn verify(&mut self) -> Result<VerifyReport> { verify::verify(&mut self.device, &self.catalog) }
@@ -198,6 +249,33 @@ impl Store {
     }
 
     pub fn mark_zone_offline(&mut self, zone: u32) -> Result<()> { self.ensure_writable()?; self.device.mark_offline(zone) }
+
+    pub fn frozen_keys(&self) -> Vec<String> { self.catalog.frozen().keys().cloned().collect() }
+    pub fn quarantined_zones(&self) -> Vec<u32> { self.catalog.zone_quarantine().keys().copied().collect() }
+    pub fn quarantine_entries(&self) -> Vec<&crate::catalog::QuarantineEntry> { self.catalog.quarantine().values().collect() }
+    pub fn record_version(&self, key: &str) -> Option<u64> { self.catalog.lookup_any(key).map(|record| record.version) }
+    pub fn live_extent(&self, key: &str) -> Option<crate::types::Extent> { self.catalog.lookup_any(key).and_then(|record| record.extent.clone()) }
+
+    /// Append an additional relocation copy of a currently published version
+    /// without changing the catalog.  This models redundant same-version
+    /// history that the repair workflow may use as proven evidence; normal
+    /// foreground writes never produce such duplicates.  Intended for tests
+    /// and controlled repair tooling.
+    pub fn append_redundant_copy(&mut self, key: &str, request_id: &str) -> Result<crate::types::Extent> {
+        self.ensure_writable()?;
+        let record = self.catalog.lookup(key)?.clone();
+        let extent = record.extent.as_ref().unwrap().clone();
+        let source = self.device.read_frame(&extent)?;
+        if source.key != key || source.version != record.version {
+            return Err(Error::InvalidState(format!("frame identity mismatch for {key}")));
+        }
+        let policy = self.config.append_policy.clone();
+        let relocation_seq = self.catalog.next_commit_seq()?;
+        let mut coordinator = AppendCoordinator {
+            device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy,
+        };
+        coordinator.append_relocated(&source, relocation_seq, request_id.to_string(), extent.zone, FaultPoint::None)
+    }
 
     fn ensure_writable(&self) -> Result<()> {
         if self.mode != OpenMode::ReadWrite { Err(Error::ReadOnly(format!("open mode is {:?}", self.mode))) } else { Ok(()) }

@@ -47,5 +47,17 @@ Relocation writes `relocate-begin`, appends copies outside the victim, writes on
 
 ## Catalog checkpoint
 
-`catalog.chk` begins `ORBIT-CHECKPOINT|2`. It includes geometry, the last committed sequence, mutation epoch, zone accounting, current segment records, and idempotency outcomes. Hex encoding protects arbitrary UTF-8 delimiters without changing identity. The final checksum covers every previous line including newlines.
+`catalog.chk` begins `ORBIT-CHECKPOINT|2`. It includes geometry, the last committed sequence, mutation epoch, zone accounting, current segment records, idempotency outcomes, frozen keys, the extent quarantine registry, and zone quarantines. Hex encoding protects arbitrary UTF-8 delimiters without changing identity. The final checksum covers every previous line including newlines.
+
+Segment lines carry a logical checksum (`logical_checksum`) over `(version, key, value bytes)` that is independent of frame kind, commit sequence, and physical placement. It is the sole proof accepted when a repair claims a replica holds the same version's bytes.
+
+## Extent quarantine and repair
+
+A scan distinguishes an isolated bad extent (trusted header, failed payload checksum) from a zone-wide failure (the header itself cannot be trusted, so the zone scan stops at a torn tail). The durable isolation workflow is:
+
+1. `freeze-key` journal record, then the catalog freezes the key while retaining its version facts (version, logical checksum, original commit sequence) and records the bad extent in the quarantine registry. Frozen keys reject every foreground write, including deletes and idempotent replays.
+2. Zone-scope failures additionally write `quarantine-zone` and take the zone offline; the zone is excluded from target selection until resolved.
+3. Repair writes `repair-begin` naming the exact replica, re-reads it from the device, and only then writes `repair-commit`. The catalog swap and the quarantine `repaired` marking commit as one operation. A begin without a commit changes nothing and is ignored on reopen, like a prepare without a commit.
+
+A replica is accepted only when a healthy frame proves the same key, the exact same version, and equal logical bytes via the logical checksum. An older version can therefore never silently take over a frozen key, and a quarantined extent or zone can never supply proof. The old extent stays in the quarantine registry as durable evidence after the repair. `commit` journal lines also carry the logical checksum so recovery can reconstruct version facts without re-reading frames whose zone generation has moved on.
 

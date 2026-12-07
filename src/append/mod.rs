@@ -4,7 +4,7 @@ use crate::catalog::Catalog;
 use crate::device::ZonedDevice;
 use crate::error::{Error, Result};
 use crate::recovery::{Journal, JournalRecord};
-use crate::types::{AppendReceipt, FaultPoint, Frame, FrameKind, ZoneId, ZoneState};
+use crate::types::{logical_checksum, AppendReceipt, FaultPoint, Frame, FrameKind, ZoneId, ZoneState};
 
 #[derive(Clone, Debug)]
 pub struct AppendPolicy {
@@ -26,6 +26,7 @@ pub struct AppendCoordinator<'a> {
 impl<'a> AppendCoordinator<'a> {
     pub fn put(&mut self, key: &str, value: &[u8], request_id: &str, fault: FaultPoint) -> Result<AppendReceipt> {
         self.validate_input(key, request_id)?;
+        if self.catalog.is_frozen(key) { return Err(Error::KeyFrozen(key.to_string())); }
         if let Some(outcome) = self.catalog.request_outcome(request_id) {
             if outcome.key != key || outcome.deleted { return Err(Error::InvalidState(format!("request {request_id} was already used for another operation"))); }
             return Ok(outcome.receipt(true));
@@ -38,6 +39,7 @@ impl<'a> AppendCoordinator<'a> {
 
     pub fn delete(&mut self, key: &str, request_id: &str, fault: FaultPoint) -> Result<AppendReceipt> {
         self.validate_input(key, request_id)?;
+        if self.catalog.is_frozen(key) { return Err(Error::KeyFrozen(key.to_string())); }
         if self.catalog.lookup_any(key).is_none() { return Err(Error::SegmentNotFound(key.to_string())); }
         if let Some(outcome) = self.catalog.request_outcome(request_id) {
             if outcome.key != key || !outcome.deleted { return Err(Error::InvalidState(format!("request {request_id} was already used for another operation"))); }
@@ -66,12 +68,13 @@ impl<'a> AppendCoordinator<'a> {
         let device_fault = if matches!(fault, FaultPoint::AfterFrameHeader | FaultPoint::AfterDeviceSync) { fault } else { FaultPoint::None };
         let position = self.device.append(target, &frame, device_fault)?;
         if fault == FaultPoint::BeforeJournalCommit { return Err(Error::FaultInjected(fault.as_str().into())); }
-        self.journal.append(&JournalRecord::Commit { seq: frame.commit_seq, extent: position.extent.clone() })?;
+        let logical = logical_checksum(&frame.key, frame.version, &frame.value);
+        self.journal.append(&JournalRecord::Commit { seq: frame.commit_seq, extent: position.extent.clone(), logical })?;
         if fault == FaultPoint::AfterJournalCommit { return Err(Error::FaultInjected(fault.as_str().into())); }
         if deleted {
             self.catalog.publish_delete(frame.key, frame.version, frame.commit_seq, frame.request_id, &position.extent)
         } else {
-            self.catalog.publish_data(frame.key, frame.version, frame.commit_seq, frame.request_id, position.extent)
+            self.catalog.publish_data(frame.key, frame.version, frame.commit_seq, frame.request_id, position.extent, &frame.value)
         }
     }
 
@@ -84,22 +87,23 @@ impl<'a> AppendCoordinator<'a> {
     fn select_zone(&mut self, needed: u64, excluded: Option<ZoneId>, reclaim_write: bool) -> Result<ZoneId> {
         let geometry = self.device.geometry();
         let reports = self.device.reports().to_vec();
-        if let Some(zone) = reports.iter().find(|z| z.state == ZoneState::Open && Some(z.id) != excluded && z.remaining(&geometry) >= needed).map(|z| z.id) {
+        let writable = |zone: ZoneId| !self.catalog.is_zone_quarantined(zone) && Some(zone) != excluded;
+        if let Some(zone) = reports.iter().find(|z| z.state == ZoneState::Open && writable(z.id) && z.remaining(&geometry) >= needed).map(|z| z.id) {
             return Ok(zone);
         }
         if self.policy.close_open_zone_on_miss {
-            for zone in reports.iter().filter(|z| z.state == ZoneState::Open && Some(z.id) != excluded && z.remaining(&geometry) < needed).map(|z| z.id).collect::<Vec<_>>() {
+            for zone in reports.iter().filter(|z| z.state == ZoneState::Open && writable(z.id) && z.remaining(&geometry) < needed).map(|z| z.id).collect::<Vec<_>>() {
                 self.device.close_zone(zone)?;
             }
         }
         let reports = self.device.reports().to_vec();
-        let empty_count = reports.iter().filter(|z| z.state == ZoneState::Empty && Some(z.id) != excluded).count() as u32;
+        let empty_count = reports.iter().filter(|z| z.state == ZoneState::Empty && writable(z.id)).count() as u32;
         let required_reserve = if reclaim_write { 0 } else { self.policy.reserve_empty_zones };
         if empty_count <= required_reserve {
             return Err(Error::ReclaimUnavailable(format!("{empty_count} empty zones remain; {required_reserve} reserved for relocation")));
         }
-        let candidate = reports.iter().find(|z| z.state == ZoneState::Empty && Some(z.id) != excluded && geometry.zone_capacity >= needed).map(|z| z.id)
-            .or_else(|| reports.iter().find(|z| z.state == ZoneState::Closed && Some(z.id) != excluded && z.remaining(&geometry) >= needed).map(|z| z.id))
+        let candidate = reports.iter().find(|z| z.state == ZoneState::Empty && writable(z.id) && geometry.zone_capacity >= needed).map(|z| z.id)
+            .or_else(|| reports.iter().find(|z| z.state == ZoneState::Closed && writable(z.id) && z.remaining(&geometry) >= needed).map(|z| z.id))
             .ok_or_else(|| Error::ZoneFull { zone: excluded.unwrap_or(0), needed, remaining: 0 })?;
         self.device.open_zone(candidate)?;
         Ok(candidate)
