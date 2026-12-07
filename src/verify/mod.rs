@@ -1,10 +1,12 @@
 //! Independent device scan, catalog comparison, and rebuild reference.
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, ReclaimTxnState};
 use crate::device::{ScanStop, ZonedDevice};
 use crate::error::{Error, Result};
+use crate::recovery::reclaimable_orphan_identities;
 use crate::types::{FrameKind, ScannedFrame, SegmentRecord, ZoneId, ZoneUsage};
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IssueSeverity { Warning, Error }
@@ -24,6 +26,7 @@ pub struct VerifyReport {
     pub frames_scanned: usize,
     pub live_records_checked: usize,
     pub orphan_frames: usize,
+    pub reclaim_orphan_frames: usize,
     pub torn_tails: usize,
     pub issues: Vec<VerifyIssue>,
     pub reconstructed: BTreeMap<String, RebuiltRecord>,
@@ -44,7 +47,7 @@ pub struct RebuiltRecord {
     pub extent: Option<crate::types::Extent>,
 }
 
-pub fn verify(device: &mut ZonedDevice, catalog: &Catalog) -> Result<VerifyReport> {
+pub fn verify(root: &Path, device: &mut ZonedDevice, catalog: &Catalog) -> Result<VerifyReport> {
     let mut report = VerifyReport::default();
     let scans = device.scan_all(true)?;
     report.zones_scanned = scans.len();
@@ -61,13 +64,26 @@ pub fn verify(device: &mut ZonedDevice, catalog: &Catalog) -> Result<VerifyRepor
             if frames_by_identity.insert(identity, scanned.clone()).is_some() {
                 report.issues.push(VerifyIssue { severity: IssueSeverity::Error, code: "DUPLICATE_EXTENT", message: "two scanned frames have the same identity".into(), zone: Some(scanned.extent.zone), key: Some(scanned.frame.key.clone()) });
             }
-            let usage = report.calculated_usage.entry(scanned.extent.zone).or_default();
-            usage.physical_bytes = usage.physical_bytes.saturating_add(scanned.extent.physical_len);
-            usage.frame_count = usage.frame_count.saturating_add(1);
             all.push(scanned);
         }
     }
-    report.reconstructed = rebuild_records(&all);
+    // Relocation frames belonging to a moving or aborted reclaim transaction are
+    // deliberate reclaimable orphans: they must never act as mapping authority,
+    // must not be charged against the catalog's zone accounting, and wait for the
+    // victim zone to be reset.  The journal retains that classification even
+    // after the in-memory transaction record has been forgotten.
+    let mut reclaimable: HashMap<(ZoneId, u64, u64), ReclaimTxnState> = catalog
+        .reclaim_transaction()
+        .into_iter()
+        .filter(|txn| txn.state != ReclaimTxnState::Committed)
+        .flat_map(|txn| txn.moves.iter().map(move |m| ((m.new_extent.zone, m.new_extent.offset, m.new_extent.generation), txn.state)))
+        .collect();
+    for identity in reclaimable_orphan_identities(root)? {
+        reclaimable.entry(identity.0).or_insert(ReclaimTxnState::Aborted);
+    }
+    let is_reclaimable = |scanned: &ScannedFrame| reclaimable.contains_key(&(scanned.extent.zone, scanned.extent.offset, scanned.extent.generation));
+    let authority_frames: Vec<ScannedFrame> = all.iter().filter(|s| !is_reclaimable(s)).cloned().collect();
+    report.reconstructed = rebuild_records(&authority_frames);
     let mut referenced = HashMap::new();
     for record in catalog.records() {
         if let Some(extent) = &record.extent {
@@ -94,9 +110,22 @@ pub fn verify(device: &mut ZonedDevice, catalog: &Catalog) -> Result<VerifyRepor
     }
     for scanned in &all {
         let identity = (scanned.extent.zone, scanned.extent.offset, scanned.extent.generation);
+        if let Some(state) = reclaimable.get(&identity) {
+            report.reclaim_orphan_frames += 1;
+            report.issues.push(VerifyIssue {
+                severity: IssueSeverity::Warning,
+                code: "RECLAIMABLE_ORPHAN",
+                message: format!("relocation frame for {} belongs to a {} reclaim transaction and waits for zone reset", scanned.frame.key, state.as_str()),
+                zone: Some(scanned.extent.zone),
+                key: Some(scanned.frame.key.clone()),
+            });
+            continue;
+        }
+        let usage = report.calculated_usage.entry(scanned.extent.zone).or_default();
+        usage.physical_bytes = usage.physical_bytes.saturating_add(scanned.extent.physical_len);
+        usage.frame_count = usage.frame_count.saturating_add(1);
         if !referenced.contains_key(&identity) {
             report.orphan_frames += 1;
-            let usage = report.calculated_usage.entry(scanned.extent.zone).or_default();
             usage.dead_bytes = usage.dead_bytes.saturating_add(scanned.extent.physical_len);
         }
     }

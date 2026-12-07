@@ -4,7 +4,7 @@ use crate::append::{AppendCoordinator, AppendPolicy};
 use crate::catalog::Catalog;
 use crate::device::ZonedDevice;
 use crate::error::{Error, Result};
-use crate::reclaim::{self, ReclaimPolicy, ReclaimReport};
+use crate::reclaim::{self, ReclaimAbortReport, ReclaimPolicy, ReclaimReport, ReclaimTxnStatus};
 use crate::recovery::{recover_catalog, CheckpointStore, Journal, JournalRecord, RecoveryReport};
 use crate::types::{AppendReceipt, DeviceGeometry, FaultPoint, ZoneReport, ZoneUsage};
 use crate::verify::{self, VerifyReport};
@@ -42,6 +42,7 @@ pub struct StoreStatus {
     pub dead_bytes: u64,
     pub zones: Vec<ZoneReport>,
     pub usage: Vec<(u32, ZoneUsage)>,
+    pub reclaim: Option<ReclaimTxnStatus>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -107,12 +108,14 @@ impl Store {
     pub fn put(&mut self, key: &str, value: &[u8], request_id: &str) -> Result<AppendReceipt> { self.put_with_fault(key, value, request_id, FaultPoint::None) }
     pub fn put_with_fault(&mut self, key: &str, value: &[u8], request_id: &str, fault: FaultPoint) -> Result<AppendReceipt> {
         self.ensure_writable()?;
+        self.catalog.ensure_no_active_reclaim()?;
         AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone() }.put(key, value, request_id, fault)
     }
 
     pub fn delete(&mut self, key: &str, request_id: &str) -> Result<AppendReceipt> { self.delete_with_fault(key, request_id, FaultPoint::None) }
     pub fn delete_with_fault(&mut self, key: &str, request_id: &str, fault: FaultPoint) -> Result<AppendReceipt> {
         self.ensure_writable()?;
+        self.catalog.ensure_no_active_reclaim()?;
         AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone() }.delete(key, request_id, fault)
     }
 
@@ -147,7 +150,64 @@ impl Store {
         reclaim::reclaim_zone(&mut self.device, &mut self.catalog, &mut self.journal, zone, fault)
     }
 
-    pub fn verify(&mut self) -> Result<VerifyReport> { verify::verify(&mut self.device, &self.catalog) }
+    /// Open a durable reclaim transaction against the highest-score victim.
+    pub fn reclaim_begin(&mut self) -> Result<ReclaimTxnStatus> {
+        self.ensure_writable()?;
+        let victim = reclaim::candidates(&self.device, &self.catalog, &self.config.reclaim_policy).into_iter().next()
+            .ok_or_else(|| Error::ReclaimUnavailable("no zone meets the garbage threshold".into()))?.zone;
+        reclaim::begin_reclaim(&mut self.device, &mut self.catalog, &mut self.journal, victim)
+    }
+
+    /// Open a durable reclaim transaction against an explicit victim zone.
+    pub fn reclaim_begin_zone(&mut self, victim: u32) -> Result<ReclaimTxnStatus> {
+        self.ensure_writable()?;
+        reclaim::begin_reclaim(&mut self.device, &mut self.catalog, &mut self.journal, victim)
+    }
+
+    /// Copy remaining live victim frames; safe to call repeatedly, including
+    /// after reopening a store that crashed mid-move.
+    pub fn reclaim_continue(&mut self, fault: FaultPoint) -> Result<ReclaimTxnStatus> {
+        self.ensure_writable()?;
+        let seq = self.require_reclaim()?.seq;
+        reclaim::drive_moves(&mut self.device, &mut self.catalog, &mut self.journal, seq, fault)
+    }
+
+    /// Publish the all-or-nothing mapping switch once every move is durable.
+    pub fn reclaim_commit(&mut self, fault: FaultPoint) -> Result<ReclaimTxnStatus> {
+        self.ensure_writable()?;
+        let seq = self.require_reclaim()?.seq;
+        reclaim::commit_reclaim(&mut self.device, &mut self.catalog, &mut self.journal, seq, fault)
+    }
+
+    /// Reset the committed victim; refused while references remain.
+    pub fn reclaim_finish_reset(&mut self, fault: FaultPoint) -> Result<ReclaimReport> {
+        self.ensure_writable()?;
+        let seq = self.require_reclaim()?.seq;
+        reclaim::finish_reset(&mut self.device, &mut self.catalog, &mut self.journal, seq, fault)
+    }
+
+    /// Cancel a moving transaction; its new frames become reclaimable orphans.
+    pub fn reclaim_abort(&mut self) -> Result<ReclaimAbortReport> {
+        self.ensure_writable()?;
+        let seq = self.require_reclaim()?.seq;
+        reclaim::abort_reclaim(&mut self.catalog, &mut self.journal, seq)
+    }
+
+    /// Drop the retained record of an aborted transaction.
+    pub fn reclaim_forget(&mut self) -> Result<()> {
+        self.ensure_writable()?;
+        let seq = self.require_reclaim()?.seq;
+        reclaim::forget_reclaim(&mut self.catalog, &mut self.journal, seq)
+    }
+
+    /// Queryable transaction state, available in read-only opens too.
+    pub fn reclaim_transaction(&self) -> Option<ReclaimTxnStatus> { reclaim::transaction_status(&self.catalog) }
+
+    fn require_reclaim(&self) -> Result<ReclaimTxnStatus> {
+        self.reclaim_transaction().ok_or_else(|| Error::InvalidState("no reclaim transaction is in progress".into()))
+    }
+
+    pub fn verify(&mut self) -> Result<VerifyReport> { verify::verify(&self.root, &mut self.device, &self.catalog) }
     pub fn verify_clean(&mut self) -> Result<VerifyReport> { let report = self.verify()?; verify::require_clean(&report)?; Ok(report) }
 
     pub fn status(&self) -> StoreStatus {
@@ -158,6 +218,7 @@ impl Store {
             root: self.root.clone(), mode: self.mode, last_commit_seq: self.catalog.last_commit_seq(), mutation_epoch: self.catalog.mutation_epoch(),
             live_segments: self.catalog.live_count(), deleted_segments: self.catalog.deleted_count(), logical_bytes, physical_bytes, dead_bytes,
             zones: self.device.reports().to_vec(), usage: self.catalog.zone_usage().iter().map(|(z, u)| (*z, u.clone())).collect(),
+            reclaim: reclaim::transaction_status(&self.catalog),
         }
     }
 
@@ -187,6 +248,12 @@ impl Store {
                     self.delete(key, &request)?; report.deletes += 1;
                 }
                 "reclaim" => { self.reclaim()?; report.reclaims += 1; }
+                "reclaim-begin" => { self.reclaim_begin()?; report.reclaims += 1; }
+                "reclaim-continue" => { self.reclaim_continue(FaultPoint::None)?; }
+                "reclaim-commit" => { self.reclaim_commit(FaultPoint::None)?; }
+                "reclaim-reset" => { self.reclaim_finish_reset(FaultPoint::None)?; }
+                "reclaim-abort" => { self.reclaim_abort()?; }
+                "reclaim-forget" => { self.reclaim_forget()?; }
                 "checkpoint" => { self.checkpoint(FaultPoint::None)?; }
                 other => return Err(Error::InvalidArgument(format!("workload line {} has unknown operation {other}", index + 1))),
             }

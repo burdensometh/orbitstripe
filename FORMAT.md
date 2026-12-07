@@ -39,7 +39,24 @@ A prepare without commit is not readable. A commit after the last checkpoint is 
 
 ## Relocation ordering
 
-Relocation writes `relocate-begin`, appends copies outside the victim, writes one `relocate-move` per copy, and then writes `relocate-commit`. Only after that durable boundary does the catalog swap all referenced extents as one operation. The victim is reset after no live record references it; `zone-reset` records the new generation. A stale extent can therefore never become valid merely because its byte offset is reused.
+Reclamation runs as a durable, queryable transaction rather than an all-or-nothing function call. The journal records the lifecycle:
+
+1. `relocate-begin|seq|victim` opens the transaction; the catalog stores a `moving` record but changes no key mapping.
+2. Each copied frame is followed by `relocate-move|seq|key|old_extent|new_extent`. During the whole moving phase every reader keeps resolving keys through their old extent, so a partial directory can never be observed.
+3. `relocate-commit|seq` is the single durable boundary. Only after it is synced does the catalog validate every old extent and switch the complete key directory to the new extents inside one mutation epoch; the transaction state becomes `committed`.
+4. The victim is reset only after no live record references it. `zone-reset` records the new generation and retires the transaction.
+
+A moving transaction may be cancelled with `relocate-abort|seq`. No mapping changes; the already-written relocation frames are classified as reclaimable orphans and wait for their zone to be reset. `relocate-forget|seq` drops the retained aborted transaction while leaving that journal-based classification in place. An aborted sequence is recorded as used (`reclaim-used-seq` in the checkpoint) and is never reallocated, so journal history stays unambiguous across reopen. Reopening reconstructs the transaction from the checkpoint plus a journal pre-pass; a caller can then resume (`relocate-move` records are idempotent per key) or abort, but can never observe a partial new mapping.
+
+## Reclaim checkpoint records
+
+`catalog.chk` may contain:
+
+- `reclaim-txn|seq|victim|state` where state is `moving`, `committed`, or `aborted`;
+- one `reclaim-move|key_hex|old_extent|new_extent|seq` per recorded relocation;
+- `reclaim-used-seq|seq` for every sequence consumed by an aborted transaction.
+
+Independent verification treats relocation frames of non-committed transactions as `RECLAIMABLE_ORPHAN` warnings: they are not mapping authority and are excluded from zone accounting until their generation is invalidated by a reset.
 
 ## Zone metadata
 
@@ -47,5 +64,5 @@ Relocation writes `relocate-begin`, appends copies outside the victim, writes on
 
 ## Catalog checkpoint
 
-`catalog.chk` begins `ORBIT-CHECKPOINT|2`. It includes geometry, the last committed sequence, mutation epoch, zone accounting, current segment records, and idempotency outcomes. Hex encoding protects arbitrary UTF-8 delimiters without changing identity. The final checksum covers every previous line including newlines.
+`catalog.chk` begins `ORBIT-CHECKPOINT|2`. It includes geometry, the last committed sequence, mutation epoch, zone accounting, current segment records, idempotency outcomes, and any in-flight or retained reclaim transaction and its consumed sequences. Hex encoding protects arbitrary UTF-8 delimiters without changing identity. The final checksum covers every previous line including newlines.
 

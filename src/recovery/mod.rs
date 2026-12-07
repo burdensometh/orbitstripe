@@ -1,10 +1,10 @@
 //! Write-ahead journal, checkpoints, and deterministic catalog recovery.
 
-use crate::catalog::{Catalog, CatalogSnapshot, RequestOutcome};
+use crate::catalog::{Catalog, CatalogSnapshot, ReclaimMove, ReclaimTransaction, ReclaimTxnState, RequestOutcome};
 use crate::device::ZonedDevice;
 use crate::encoding::{atomic_write, checksum64, decode_hex, encode_hex, metadata_error, parse_u32, parse_u64, split_exact};
 use crate::error::{Error, Result};
-use crate::types::{CommitSeq, DeviceGeometry, Extent, FrameKind, SegmentRecord, ZoneUsage};
+use crate::types::{CommitSeq, DeviceGeometry, Extent, FrameKind, SegmentRecord, ZoneId, ZoneUsage};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
@@ -22,6 +22,8 @@ pub enum JournalRecord {
     RelocateBegin { seq: CommitSeq, victim: u32 },
     RelocateMove { seq: CommitSeq, key: String, old_extent: Extent, new_extent: Extent },
     RelocateCommit { seq: CommitSeq },
+    RelocateAbort { seq: CommitSeq },
+    RelocateForget { seq: CommitSeq },
     ZoneReset { seq: CommitSeq, zone: u32, generation: u64 },
     Checkpoint { seq: CommitSeq, checksum: u64 },
 }
@@ -30,7 +32,8 @@ impl JournalRecord {
     pub fn seq(&self) -> CommitSeq {
         match self {
             Self::Prepare { seq, .. } | Self::Commit { seq, .. } | Self::RelocateBegin { seq, .. } |
-            Self::RelocateMove { seq, .. } | Self::RelocateCommit { seq } | Self::ZoneReset { seq, .. } |
+            Self::RelocateMove { seq, .. } | Self::RelocateCommit { seq } | Self::RelocateAbort { seq } |
+            Self::RelocateForget { seq } | Self::ZoneReset { seq, .. } |
             Self::Checkpoint { seq, .. } => *seq,
         }
     }
@@ -42,6 +45,8 @@ impl JournalRecord {
             Self::RelocateBegin { seq, victim } => format!("relocate-begin|{seq}|{victim}"),
             Self::RelocateMove { seq, key, old_extent, new_extent } => format!("relocate-move|{seq}|{}|{}|{}", encode_hex(key.as_bytes()), encode_extent(old_extent), encode_extent(new_extent)),
             Self::RelocateCommit { seq } => format!("relocate-commit|{seq}"),
+            Self::RelocateAbort { seq } => format!("relocate-abort|{seq}"),
+            Self::RelocateForget { seq } => format!("relocate-forget|{seq}"),
             Self::ZoneReset { seq, zone, generation } => format!("zone-reset|{seq}|{zone}|{generation}"),
             Self::Checkpoint { seq, checksum } => format!("checkpoint|{seq}|{checksum:016x}"),
         }
@@ -69,6 +74,8 @@ impl JournalRecord {
                 new_extent: decode_extent(&fields[9..15])?,
             }),
             Some("relocate-commit") if fields.len() == 2 => Ok(Self::RelocateCommit { seq: parse_u64(fields[1], "sequence")? }),
+            Some("relocate-abort") if fields.len() == 2 => Ok(Self::RelocateAbort { seq: parse_u64(fields[1], "sequence")? }),
+            Some("relocate-forget") if fields.len() == 2 => Ok(Self::RelocateForget { seq: parse_u64(fields[1], "sequence")? }),
             Some("zone-reset") if fields.len() == 4 => Ok(Self::ZoneReset { seq: parse_u64(fields[1], "sequence")?, zone: parse_u32(fields[2], "zone")?, generation: parse_u64(fields[3], "generation")? }),
             Some("checkpoint") if fields.len() == 3 => Ok(Self::Checkpoint { seq: parse_u64(fields[1], "sequence")?, checksum: u64::from_str_radix(fields[2], 16).map_err(|_| "invalid checkpoint checksum")? }),
             Some(kind) => Err(format!("invalid {kind} journal record with {} fields", fields.len())),
@@ -190,6 +197,15 @@ impl CheckpointStore {
             let extent = outcome.extent.as_ref().map(encode_extent).unwrap_or_else(|| "-|-|-|-|-|-".into());
             body.push_str(&format!("request|{}|{}|{}|{}|{}|{}|{}\n", encode_hex(request.as_bytes()), encode_hex(outcome.key.as_bytes()), outcome.version, outcome.commit_seq, u8::from(outcome.deleted), extent, if outcome.deleted { "d" } else { "v" }));
         }
+        if let Some(txn) = snapshot.reclaim.as_ref() {
+            body.push_str(&format!("reclaim-txn|{}|{}|{}\n", txn.seq, txn.victim, txn.state.as_str()));
+            for move_record in &txn.moves {
+                body.push_str(&format!("reclaim-move|{}|{}|{}|{}\n", encode_hex(move_record.key.as_bytes()), encode_extent(&move_record.old_extent), encode_extent(&move_record.new_extent), txn.seq));
+            }
+        }
+        for seq in &snapshot.used_commit_seqs {
+            body.push_str(&format!("reclaim-used-seq|{seq}\n"));
+        }
         let checksum = checksum64(body.as_bytes());
         body.push_str(&format!("checksum|{checksum:016x}\n"));
         atomic_write(&self.path, body.as_bytes())?;
@@ -225,6 +241,8 @@ impl CheckpointStore {
         let mut records = Vec::new();
         let mut requests = Vec::new();
         let mut usage = Vec::new();
+        let mut reclaim_txn: Option<ReclaimTransaction> = None;
+        let mut used_commit_seqs: Vec<CommitSeq> = Vec::new();
         for (index, line) in lines.iter().enumerate().skip(3) {
             let fields: Vec<_> = line.split('|').collect();
             match fields.first().copied() {
@@ -260,10 +278,33 @@ impl CheckpointStore {
                         deleted,
                     }));
                 }
+                Some("reclaim-txn") if fields.len() == 4 => {
+                    if reclaim_txn.is_some() { return Err(metadata_error(&self.path, index + 1, "duplicate reclaim transaction in checkpoint")); }
+                    let state = ReclaimTxnState::parse(fields[3]).ok_or_else(|| metadata_error(&self.path, index + 1, "invalid reclaim state"))?;
+                    reclaim_txn = Some(ReclaimTransaction {
+                        seq: parse_u64(fields[1], "reclaim sequence").map_err(|e| metadata_error(&self.path, index + 1, e))?,
+                        victim: parse_u32(fields[2], "victim").map_err(|e| metadata_error(&self.path, index + 1, e))?,
+                        state,
+                        moves: Vec::new(),
+                    });
+                }
+                Some("reclaim-move") if fields.len() == 15 => {
+                    let txn = reclaim_txn.as_mut().ok_or_else(|| metadata_error(&self.path, index + 1, "reclaim move without reclaim transaction"))?;
+                    let seq = parse_u64(fields[14], "reclaim sequence").map_err(|e| metadata_error(&self.path, index + 1, e))?;
+                    if seq != txn.seq { return Err(metadata_error(&self.path, index + 1, "reclaim move belongs to another transaction")); }
+                    txn.moves.push(ReclaimMove {
+                        key: decode_utf8(fields[1], "key").map_err(|e| metadata_error(&self.path, index + 1, e))?,
+                        old_extent: decode_extent(&fields[2..8]).map_err(|e| metadata_error(&self.path, index + 1, e))?,
+                        new_extent: decode_extent(&fields[8..14]).map_err(|e| metadata_error(&self.path, index + 1, e))?,
+                    });
+                }
+                Some("reclaim-used-seq") if fields.len() == 2 => {
+                    used_commit_seqs.push(parse_u64(fields[1], "used sequence").map_err(|e| metadata_error(&self.path, index + 1, e))?);
+                }
                 _ => return Err(metadata_error(&self.path, index + 1, "invalid checkpoint record")),
             }
         }
-        Ok(Some(CatalogSnapshot { records, requests, zone_usage: usage, last_commit_seq, mutation_epoch }))
+        Ok(Some(CatalogSnapshot { records, requests, zone_usage: usage, last_commit_seq, mutation_epoch, reclaim: reclaim_txn, used_commit_seqs }))
     }
 }
 
@@ -274,6 +315,8 @@ pub struct RecoveryReport {
     pub replayed_commits: usize,
     pub ignored_prepares: usize,
     pub replayed_relocations: usize,
+    pub recovered_reclaims: usize,
+    pub reclaimed_orphan_frames: usize,
     pub truncated_journal_tail: Option<String>,
     pub device_frames_checked: usize,
     pub orphan_frames: usize,
@@ -281,6 +324,76 @@ pub struct RecoveryReport {
 
 #[derive(Clone, Debug)]
 struct PendingWrite { kind: FrameKind, key: String, version: u64, request_id: String, extent: Option<Extent> }
+
+/// Reconstruct the latest state of reclaim transactions that were still open
+/// after the supplied checkpoint sequence.  The pre-pass reads the whole log
+/// but drops every transaction whose lifecycle terminated at or before the
+/// checkpoint: those are already represented inside the catalog snapshot.
+fn reconstruct_reclaims(records: &[JournalRecord], checkpoint_seq: CommitSeq) -> Vec<ReclaimTransaction> {
+    let mut order: Vec<CommitSeq> = Vec::new();
+    let mut txns: BTreeMap<CommitSeq, ReclaimTransaction> = BTreeMap::new();
+    let mut moves: BTreeMap<CommitSeq, Vec<ReclaimMove>> = BTreeMap::new();
+    let mut terminal: BTreeMap<CommitSeq, CommitSeq> = BTreeMap::new();
+    for record in records {
+        match record {
+            JournalRecord::RelocateBegin { seq, victim } => {
+                if !txns.contains_key(seq) {
+                    order.push(*seq);
+                    txns.insert(*seq, ReclaimTransaction { seq: *seq, victim: *victim, state: ReclaimTxnState::Moving, moves: Vec::new() });
+                }
+            }
+            JournalRecord::RelocateMove { seq, key, old_extent, new_extent } => {
+                moves.entry(*seq).or_default().push(ReclaimMove { key: key.clone(), old_extent: old_extent.clone(), new_extent: new_extent.clone() });
+            }
+            JournalRecord::RelocateCommit { seq } => { if let Some(txn) = txns.get_mut(seq) { txn.state = ReclaimTxnState::Committed; } }
+            JournalRecord::RelocateAbort { seq } => { if let Some(txn) = txns.get_mut(seq) { txn.state = ReclaimTxnState::Aborted; } }
+            JournalRecord::ZoneReset { seq, .. } => { terminal.insert(*seq, *seq); }
+            JournalRecord::RelocateForget { seq } => { terminal.insert(*seq, *seq); }
+            _ => {}
+        }
+    }
+    for seq in order {
+        if let Some(term_seq) = terminal.get(&seq) {
+            if *term_seq <= checkpoint_seq {
+                txns.remove(&seq);
+                moves.remove(&seq);
+                continue;
+            }
+        }
+        if let Some(txn) = txns.get_mut(&seq) {
+            txn.moves = moves.remove(&seq).unwrap_or_default();
+        }
+    }
+    txns.into_values().collect()
+}
+
+/// Frame identities written by reclaim transactions that never committed.
+/// These stay explainable reclaimable orphans even after the transaction
+/// record itself has been forgotten, until their zone is physically reset.
+/// A zone reset invalidates the frame generation, so the identities stop
+/// matching any later scan.
+pub fn reclaimable_orphan_identities(root: &Path) -> Result<BTreeMap<(ZoneId, u64, u64), ()>> {
+    let journal = Journal::open(root, true)?;
+    let read = journal.records(true)?;
+    let mut committed: std::collections::HashSet<CommitSeq> = std::collections::HashSet::new();
+    let mut reset: std::collections::HashSet<CommitSeq> = std::collections::HashSet::new();
+    for record in &read.records {
+        match record {
+            JournalRecord::RelocateCommit { seq } => { committed.insert(*seq); }
+            JournalRecord::ZoneReset { seq, .. } => { reset.insert(*seq); }
+            _ => {}
+        }
+    }
+    let mut result = BTreeMap::new();
+    for record in &read.records {
+        if let JournalRecord::RelocateMove { seq, new_extent, .. } = record {
+            if !committed.contains(seq) && !reset.contains(seq) {
+                result.insert((new_extent.zone, new_extent.offset, new_extent.generation), ());
+            }
+        }
+    }
+    Ok(result)
+}
 
 pub fn recover_catalog(root: &Path, device: &mut ZonedDevice, tolerate_truncated_tail: bool) -> Result<(Catalog, RecoveryReport)> {
     let geometry = device.geometry();
@@ -295,8 +408,19 @@ pub fn recover_catalog(root: &Path, device: &mut ZonedDevice, tolerate_truncated
     let journal = Journal::open(root, true)?;
     let read = journal.records(tolerate_truncated_tail)?;
     report.truncated_journal_tail = read.truncated_tail;
+    // Journal pre-pass: durable reclaim transaction state is queryable and
+    // resumable even when the last checkpoint never mentioned it.
+    for txn in reconstruct_reclaims(&read.records, report.checkpoint_seq) {
+        catalog.install_reclaim(txn)?;
+        report.recovered_reclaims += 1;
+    }
+    // An abort durably consumed its sequence even when the checkpoint (and the
+    // main loop's sequence filter) predates the record.  Mark the sequence used
+    // so a reopened store never hands it to a new transaction.
+    for record in &read.records {
+        if let JournalRecord::RelocateAbort { seq } = record { catalog.mark_seq_used(*seq); }
+    }
     let mut pending: HashMap<CommitSeq, PendingWrite> = HashMap::new();
-    let mut relocation_moves: HashMap<CommitSeq, Vec<(String, Extent, Extent)>> = HashMap::new();
     for record in read.records {
         if record.seq() <= report.checkpoint_seq { continue; }
         match record {
@@ -311,13 +435,14 @@ pub fn recover_catalog(root: &Path, device: &mut ZonedDevice, tolerate_truncated
                 pending.remove(&seq);
                 report.replayed_commits += 1;
             }
-            JournalRecord::RelocateBegin { seq, .. } => { relocation_moves.entry(seq).or_default(); }
-            JournalRecord::RelocateMove { seq, key, old_extent, new_extent } => relocation_moves.entry(seq).or_default().push((key, old_extent, new_extent)),
+            JournalRecord::RelocateBegin { seq, victim } => catalog.replay_reclaim_begin(seq, victim)?,
+            JournalRecord::RelocateMove { seq, key, old_extent, new_extent } => catalog.replay_reclaim_move(seq, key, old_extent, new_extent)?,
             JournalRecord::RelocateCommit { seq } => {
-                let moves = relocation_moves.remove(&seq).ok_or_else(|| Error::RecoveryConflict(format!("relocation {seq} has no begin")))?;
-                catalog.replay_relocations(seq, &moves)?;
+                catalog.commit_reclaim(seq)?;
                 report.replayed_relocations += 1;
             }
+            JournalRecord::RelocateAbort { seq } => catalog.replay_reclaim_abort(seq)?,
+            JournalRecord::RelocateForget { seq } => catalog.replay_reclaim_forget(seq)?,
             JournalRecord::ZoneReset { zone, generation, .. } => {
                 let actual = device.report(zone)?.generation;
                 if actual < generation { return Err(Error::RecoveryConflict(format!("journal records reset generation {generation} for zone {zone}, device reports {actual}"))); }
@@ -326,15 +451,29 @@ pub fn recover_catalog(root: &Path, device: &mut ZonedDevice, tolerate_truncated
             JournalRecord::Checkpoint { .. } => {}
         }
     }
-    report.ignored_prepares = pending.len() + relocation_moves.len();
-    validate_catalog_extents(device, &catalog, &mut report)?;
+    report.ignored_prepares = pending.len();
+    validate_catalog_extents(root, device, &catalog, &mut report)?;
+    catalog.validate()?;
     Ok((catalog, report))
 }
 
-fn validate_catalog_extents(device: &mut ZonedDevice, catalog: &Catalog, report: &mut RecoveryReport) -> Result<()> {
+fn validate_catalog_extents(root: &Path, device: &mut ZonedDevice, catalog: &Catalog, report: &mut RecoveryReport) -> Result<()> {
     let mut referenced = BTreeMap::new();
     for record in catalog.records() {
         if let Some(extent) = &record.extent { referenced.insert((extent.zone, extent.offset, extent.generation), record.key.clone()); }
+    }
+    // Every relocation frame written by a transaction that never committed (a
+    // moving transaction or a retained/forgotten abort) is an explainable,
+    // reclaimable orphan rather than an anonymous frame.
+    let mut reclaimable: BTreeMap<(ZoneId, u64, u64), ()> = catalog
+        .reclaim_transaction()
+        .into_iter()
+        .filter(|txn| txn.state != ReclaimTxnState::Committed)
+        .flat_map(|txn| txn.moves.iter().map(|m| (m.new_extent.zone, m.new_extent.offset, m.new_extent.generation)).collect::<Vec<_>>())
+        .map(|identity| (identity, ()))
+        .collect();
+    for identity in reclaimable_orphan_identities(root)? {
+        reclaimable.insert(identity.0, ());
     }
     for scan in device.scan_all(true)? {
         for scanned in scan.frames {
@@ -345,6 +484,8 @@ fn validate_catalog_extents(device: &mut ZonedDevice, catalog: &Catalog, report:
                 if scanned.frame.key != *key || scanned.frame.version != current.version {
                     return Err(Error::RecoveryConflict(format!("catalog extent for {key} points to frame {} version {}", scanned.frame.key, scanned.frame.version)));
                 }
+            } else if reclaimable.contains_key(&identity) {
+                report.reclaimed_orphan_frames += 1;
             } else { report.orphan_frames += 1; }
         }
     }

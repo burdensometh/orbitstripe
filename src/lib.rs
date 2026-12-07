@@ -14,6 +14,8 @@ pub mod types;
 pub mod verify;
 
 pub use crate::error::{Error, Result};
+pub use crate::reclaim::{ReclaimAbortReport, ReclaimTxnStatus};
+pub use crate::catalog::{ReclaimMove, ReclaimTransaction, ReclaimTxnState};
 pub use crate::service::{OpenMode, Store, StoreConfig, StoreStatus};
 pub use crate::types::{DeviceGeometry, Extent, SegmentRecord, ZoneId, ZoneReport, ZoneState};
 

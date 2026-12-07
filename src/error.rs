@@ -23,6 +23,7 @@ pub enum Error {
     ChecksumMismatch { object: String, expected: u64, actual: u64 },
     RecoveryConflict(String),
     ReclaimUnavailable(String),
+    ReclaimBusy { seq: u64, state: String },
     FaultInjected(String),
     ReadOnly(String),
 }
@@ -47,6 +48,7 @@ impl Display for Error {
             Self::ChecksumMismatch { object, expected, actual } => write!(f, "checksum mismatch for {object}: expected {expected:016x}, got {actual:016x}"),
             Self::RecoveryConflict(msg) => write!(f, "recovery conflict: {msg}"),
             Self::ReclaimUnavailable(msg) => write!(f, "no reclaim candidate: {msg}"),
+            Self::ReclaimBusy { seq, state } => write!(f, "reclaim transaction {seq} is still {state}; finish, abort, or reopen and resume it first"),
             Self::FaultInjected(name) => write!(f, "fault injected at {name}"),
             Self::ReadOnly(msg) => write!(f, "store is read-only: {msg}"),
         }

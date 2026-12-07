@@ -6,8 +6,16 @@ The baseline supports four end-to-end flows:
 
 - append and read logical segments, including idempotent request replay and durable tombstones;
 - enforce a maximum number of open zones and roll writes at the physical frontier;
-- relocate the live extents of a garbage-heavy zone, publish the new map, and reset the victim;
+- run reclamation as a queryable, recoverable transaction: relocate the live extents while every key still reads its old extent, switch the whole directory to the new extents in one epoch, and reset the victim only at zero references;
 - reopen from checkpoint plus journal, scan the device independently, and compare both authorities.
+
+### Reclaim transactions
+
+Reclamation is no longer a single opaque call. `reclaim-begin` opens a durable transaction (`moving`), `reclaim-continue` copies the remaining live victim frames and is safe to repeat after a crash or reopen, `reclaim-commit` publishes the all-or-nothing mapping switch (`committed`), and `reclaim-reset` erases the victim once zero live records reference it. The state is queryable at any time through `reclaim-status` and the store status, including from a read-only open.
+
+- While `moving` or `committed`, foreground puts and deletes are rejected and every `get` keeps returning the old extent; no partial new mapping is ever visible.
+- `reclaim-abort` cancels a moving transaction. Its new frames become explainable, reclaimable orphans; `reclaim-forget` retires the retained record while the frames stay classified from journal history until the zone is reset.
+- An aborted transaction's commit sequence is permanently consumed and never reused. Reopening reconstructs the transaction from `catalog.chk` plus a journal pre-pass, so it can be resumed or aborted; `verify` reports its orphan frames as warnings rather than anonymous errors.
 
 It writes only inside the store directory supplied by the caller. Tests create disposable stores under the operating system's temporary directory. There is no networking, external device discovery, unsafe code, or dependency download.
 
@@ -31,6 +39,8 @@ cargo run --offline -- verify /tmp/orbit-demo
 ```
 
 `put` and `delete` require a caller-supplied request ID. Repeating an already committed request returns the original extent without consuming more device space. Reusing it for a different operation is rejected.
+
+The phased reclaim commands are `reclaim-begin [VICTIM]`, `reclaim-continue`, `reclaim-commit`, `reclaim-reset`, `reclaim-abort`, `reclaim-forget`, and `reclaim-status`. The one-shot `reclaim` command still runs the whole begin → move → commit → reset sequence over the same transaction machinery.
 
 ## Persistent files
 
