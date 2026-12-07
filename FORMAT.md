@@ -37,6 +37,10 @@ A foreground write executes:
 
 A prepare without commit is not readable. A commit after the last checkpoint is replayable. The physical scanner records complete unreferenced frames as orphans and classifies an incomplete final frame separately.
 
+### Unresolved-write takeover
+
+A fault between the durable device frame (step 2–3) and the journal commit (step 4) leaves a `prepare` line, a complete checksum-valid frame at the zone's write frontier, and no catalog outcome. A retry carrying the same request id must not append another frame: the coordinator locates the unresolved prepare and its frame and adopts it only when the request id, operation kind, key, value digest (FNV-1a of the value bytes), and target `(version, commit sequence)` all match the persisted frame exactly. On a match it appends the single missing `commit` record with the frame's original extent and publishes the catalog outcome once; the retry receipt reports the original extent with `duplicate=true`. Any mismatched coordinate is rejected with an `InvalidState` conflict, and the stranded frame is neither committed nor published under the retry's parameters. A prepare with no readable frame (for example a fault immediately after the prepare) falls back to a normal fresh append at the unchanged write pointer. Because takeover writes no new frame and no duplicate prepare, checkpoint snapshots, journal replay, per-zone accounting, and reclamation each count the adopted frame exactly once.
+
 ## Relocation ordering
 
 Relocation writes `relocate-begin`, appends copies outside the victim, writes one `relocate-move` per copy, and then writes `relocate-commit`. Only after that durable boundary does the catalog swap all referenced extents as one operation. The victim is reset after no live record references it; `zone-reset` records the new generation. A stale extent can therefore never become valid merely because its byte offset is reused.

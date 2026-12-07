@@ -30,7 +30,7 @@ cargo run --offline -- status /tmp/orbit-demo
 cargo run --offline -- verify /tmp/orbit-demo
 ```
 
-`put` and `delete` require a caller-supplied request ID. Repeating an already committed request returns the original extent without consuming more device space. Reusing it for a different operation is rejected.
+`put` and `delete` require a caller-supplied request ID. Repeating an already committed request returns the original extent without consuming more device space. Reusing it for a different operation is rejected. The same guarantee covers the crash window where the device frame is already durable but the journal commit (and catalog publish) has not landed: an identical retry safely takes over the stranded frame, fills in the missing commit, and reuses the original extent; a retry whose key, value digest, or target version differs is rejected instead of publishing the orphan under another request.
 
 ## Persistent files
 

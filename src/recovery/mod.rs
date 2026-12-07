@@ -117,8 +117,41 @@ impl Journal {
         read_journal(&self.path, tolerate_truncated_tail)
     }
 
+    /// Returns every `prepare` record whose sequence has no matching `commit`
+    /// record.  Such a prepare is the durable intent of a write that may have
+    /// already landed a complete frame on the device but never reached the
+    /// journal commit (and therefore never reached the catalog).  Foreground
+    /// retries use this to safely take over the unresolved write instead of
+    /// allocating a second frame.
+    pub fn unresolved_prepares(&self, tolerate_truncated_tail: bool) -> Result<Vec<PendingPrepare>> {
+        let read = self.records(tolerate_truncated_tail)?;
+        let mut committed: std::collections::HashSet<CommitSeq> = std::collections::HashSet::new();
+        for record in &read.records {
+            if let JournalRecord::Commit { seq, .. } = record { committed.insert(*seq); }
+        }
+        let mut pending = Vec::new();
+        for record in read.records {
+            if let JournalRecord::Prepare { seq, kind, key, version, request_id } = record {
+                if !committed.contains(&seq) {
+                    pending.push(PendingPrepare { seq, kind, key, version, request_id });
+                }
+            }
+        }
+        Ok(pending)
+    }
+
     pub fn sync(&mut self) -> Result<()> { self.file.sync_all()?; Ok(()) }
     pub fn path(&self) -> &Path { &self.path }
+}
+
+/// A durable journal `prepare` that has not yet been followed by a `commit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPrepare {
+    pub seq: CommitSeq,
+    pub kind: FrameKind,
+    pub key: String,
+    pub version: u64,
+    pub request_id: String,
 }
 
 #[derive(Clone, Debug, Default)]
