@@ -11,18 +11,52 @@ pub enum Error {
     InvalidArgument(String),
     InvalidState(String),
     ZoneNotFound(u32),
-    ZoneNotWritable { zone: u32, state: String },
-    ZoneFull { zone: u32, needed: u64, remaining: u64 },
-    OpenZoneLimit { limit: u32 },
-    SequentialWrite { zone: u32, expected: u64, actual: u64 },
+    ZoneNotWritable {
+        zone: u32,
+        state: String,
+    },
+    ZoneFull {
+        zone: u32,
+        needed: u64,
+        remaining: u64,
+    },
+    OpenZoneLimit {
+        limit: u32,
+    },
+    SequentialWrite {
+        zone: u32,
+        expected: u64,
+        actual: u64,
+    },
     SegmentNotFound(String),
     DeletedSegment(String),
-    CorruptFrame { zone: u32, offset: u64, reason: String },
-    CorruptMetadata { path: PathBuf, line: usize, reason: String },
-    UnsupportedFormat { kind: String, version: u32 },
-    ChecksumMismatch { object: String, expected: u64, actual: u64 },
+    CorruptFrame {
+        zone: u32,
+        offset: u64,
+        reason: String,
+    },
+    CorruptMetadata {
+        path: PathBuf,
+        line: usize,
+        reason: String,
+    },
+    UnsupportedFormat {
+        kind: String,
+        version: u32,
+    },
+    ChecksumMismatch {
+        object: String,
+        expected: u64,
+        actual: u64,
+    },
     RecoveryConflict(String),
     ReclaimUnavailable(String),
+    CapacityReserved {
+        seq: u64,
+        reserved_bytes: u64,
+        available_bytes: u64,
+    },
+    ReservationConflict(String),
     FaultInjected(String),
     ReadOnly(String),
 }
@@ -47,6 +81,8 @@ impl Display for Error {
             Self::ChecksumMismatch { object, expected, actual } => write!(f, "checksum mismatch for {object}: expected {expected:016x}, got {actual:016x}"),
             Self::RecoveryConflict(msg) => write!(f, "recovery conflict: {msg}"),
             Self::ReclaimUnavailable(msg) => write!(f, "no reclaim candidate: {msg}"),
+            Self::CapacityReserved { seq, reserved_bytes, available_bytes } => write!(f, "foreground write would consume capacity {reserved_bytes} bytes promised to reclaim transaction {seq}; only {available_bytes} bytes outside the reservation are available"),
+            Self::ReservationConflict(msg) => write!(f, "reclaim reservation conflict: {msg}"),
             Self::FaultInjected(name) => write!(f, "fault injected at {name}"),
             Self::ReadOnly(msg) => write!(f, "store is read-only: {msg}"),
         }
@@ -63,6 +99,7 @@ impl std::error::Error for Error {
 }
 
 impl From<io::Error> for Error {
-    fn from(value: io::Error) -> Self { Self::Io(value) }
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
 }
-

@@ -9,11 +9,12 @@ pub mod encoding;
 pub mod error;
 pub mod reclaim;
 pub mod recovery;
+pub mod reserve;
 pub mod service;
 pub mod types;
 pub mod verify;
 
 pub use crate::error::{Error, Result};
+pub use crate::reserve::{CapacityReservation, ReclaimLease, ReclaimRegistry};
 pub use crate::service::{OpenMode, Store, StoreConfig, StoreStatus};
 pub use crate::types::{DeviceGeometry, Extent, SegmentRecord, ZoneId, ZoneReport, ZoneState};
-

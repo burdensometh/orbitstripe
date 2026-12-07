@@ -39,7 +39,21 @@ A prepare without commit is not readable. A commit after the last checkpoint is 
 
 ## Relocation ordering
 
-Relocation writes `relocate-begin`, appends copies outside the victim, writes one `relocate-move` per copy, and then writes `relocate-commit`. Only after that durable boundary does the catalog swap all referenced extents as one operation. The victim is reset after no live record references it; `zone-reset` records the new generation. A stale extent can therefore never become valid merely because its byte offset is reused.
+Relocation first plans the move set: every live frame of the victim is read, each relocated frame is sized, and target placement is simulated under the same open-zone rules as foreground writes. A feasible plan is required before any relocation record or copy is written, so a victim with no reachable destination fails cleanly instead of leaving a half-started transaction.
+
+The transaction then writes `reclaim-reserve|seq|victim|required_bytes|holdout` (the holdout is a comma-separated `zone:bytes` list, `-` when empty), followed by `relocate-begin`, appends copies outside the victim, writes one `relocate-move` per copy, and then writes `relocate-commit`. The reserve is the durable capacity promise: the in-memory reservation ledger exposes its per-zone holdout to the foreground allocator, and ordinary writes may only use a zone's free space above the holdout. Relocation itself owns the reservation and all target opens still pass through the maximum-open-zone check. `reclaim-release|seq|victim|hex(reason)` records an explicit cancel and returns the holdout.
+
+Only after the durable `relocate-commit` boundary does the catalog swap all referenced extents as one operation. The victim is reset after no live record references it; `zone-reset` records the new generation. A stale extent can therefore never become valid merely because its byte offset is reused.
+
+## Reservation recovery
+
+On reopen, `recover_catalog` replays records newer than the checkpoint and reconstructs every reservation:
+
+- a reservation whose sequence has a `relocate-commit` is a completed reclaim (the later `zone-reset` is applied as usual);
+- a reservation with a `reclaim-release` is a clean cancel;
+- any other reservation is unfinished: its sequence is reported in `RecoveryReport.unfinished_reservations` and `aborted_reclaim_seqs`. The committed catalog never swapped, so the victim stays authoritative; the partial relocation copies are unreferenced garbage. A reset-aware device scan reconciles catalog physical/dead accounting for every frame not owned by the catalog (including aborted copies and frames synced without a commit), and the verifier excludes `Relocated` frames of aborted sequences from the independent `(version, commit sequence)` rebuild authority. The sequence allocator high-water mark is restored to the largest sequence seen in the journal, so a reopened process never reuses a sequence already present in the log.
+
+Reservation sequences are allocated monotonically by the catalog allocator. A lease reserves its sequence at `begin_reclaim`; foreground writes interleaved before `complete_reclaim` allocate strictly larger sequences and may commit first, so the reserved relocation is allowed to commit at its allocated (possibly lower) sequence as long as every planned old extent still matches the catalog.
 
 ## Zone metadata
 
