@@ -6,7 +6,7 @@ use crate::device::ZonedDevice;
 use crate::error::{Error, Result};
 use crate::reclaim::{self, ReclaimPolicy, ReclaimReport};
 use crate::recovery::{recover_catalog, CheckpointStore, Journal, JournalRecord, RecoveryReport};
-use crate::types::{AppendReceipt, DeviceGeometry, FaultPoint, ZoneReport, ZoneUsage};
+use crate::types::{AppendReceipt, DeviceGeometry, FaultPoint, GeometryExpansion, ZoneReport, ZoneUsage};
 use crate::verify::{self, VerifyReport};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -81,10 +81,24 @@ impl Store {
     pub fn open(root: &Path, config: StoreConfig, mode: OpenMode) -> Result<Self> {
         let read_only = mode != OpenMode::ReadWrite;
         let mut device = ZonedDevice::open(root, read_only)?;
-        let geometry = device.geometry();
-        if config.geometry != DeviceGeometry::default() && config.geometry != geometry {
-            return Err(Error::InvalidGeometry(format!("configured {:?} differs from persisted {:?}", config.geometry, geometry)));
+        let persisted = device.geometry();
+        // If the caller asks for a wider geometry, adopt it when the change is
+        // a pure zone append.  A read-only open cannot grow the file, so it
+        // keeps serving the persisted geometry until a writable open completes
+        // the expansion.  Shrinking, capacity changes, and block-size changes
+        // are rejected; so is any other non-append difference.
+        if config.geometry != DeviceGeometry::default() && config.geometry != persisted {
+            config.geometry.check_growth_from(&persisted)?;
+            if config.geometry.appends_zones_to(&persisted) {
+                if !read_only { device.grow(config.geometry, FaultPoint::None)?; }
+            } else {
+                return Err(Error::InvalidGeometry(format!(
+                    "configured {:?} differs from persisted {:?}; only appending zones is supported",
+                    config.geometry, persisted
+                )));
+            }
         }
+        let geometry = device.geometry();
         let recovery = recover_catalog(root, &mut device, config.tolerate_truncated_journal_tail);
         let (catalog, recovery_report) = match recovery {
             Ok(value) => value,
@@ -101,6 +115,7 @@ impl Store {
     }
 
     pub fn root(&self) -> &Path { &self.root }
+    pub fn geometry(&self) -> DeviceGeometry { self.device.geometry() }
     pub fn mode(&self) -> OpenMode { self.mode }
     pub fn recovery_report(&self) -> &RecoveryReport { &self.recovery_report }
 
@@ -145,6 +160,28 @@ impl Store {
     pub fn reclaim_zone(&mut self, zone: u32, fault: FaultPoint) -> Result<ReclaimReport> {
         self.ensure_writable()?;
         reclaim::reclaim_zone(&mut self.device, &mut self.catalog, &mut self.journal, zone, fault)
+    }
+
+    /// Expand the device by appending zones at the tail.  Existing zones keep
+    /// their base offsets, generations, write pointers, and live extents; the
+    /// new zones enter the catalog empty.  The expansion is recorded in the
+    /// catalog checkpoint that this call writes, so a later reopen can accept
+    /// the new geometry without special handling.
+    pub fn grow(&mut self, target: DeviceGeometry) -> Result<GeometryExpansion> { self.grow_with_fault(target, FaultPoint::None) }
+
+    pub fn grow_with_fault(&mut self, target: DeviceGeometry, fault: FaultPoint) -> Result<GeometryExpansion> {
+        self.ensure_writable()?;
+        let persisted = self.device.geometry();
+        target.check_growth_from(&persisted)?;
+        if !target.appends_zones_to(&persisted) { return Err(Error::InvalidGeometry("geometry is unchanged; growth must add zones".into())); }
+        let expansion = self.device.grow(target, fault)?;
+        self.catalog.extend_zones(target.zone_count);
+        self.config.geometry = target;
+        if fault == FaultPoint::AfterGrowthCommit { return Err(Error::FaultInjected(fault.as_str().into())); }
+        // Publish the new geometry into the checkpoint so recovery never has
+        // to infer it from a stale snapshot.
+        self.checkpoint(FaultPoint::None)?;
+        Ok(expansion)
     }
 
     pub fn verify(&mut self) -> Result<VerifyReport> { verify::verify(&mut self.device, &self.catalog) }

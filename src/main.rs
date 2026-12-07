@@ -55,6 +55,20 @@ fn run() -> orbitstripe::Result<()> {
             if !report.ok() { return Err(orbitstripe::Error::InvalidState("verification reported errors".into())); }
         }
         "reclaim" => { let root = path_arg(&args, 1)?; let mut store = Store::open(&root, StoreConfig::default(), OpenMode::ReadWrite)?; let r = store.reclaim()?; println!("victim={} moved={} logical={} physical={} amp_millis={} generation={}", r.victim, r.segments_moved, r.logical_bytes_moved, r.physical_bytes_written, r.write_amplification_millis, r.reset_generation); }
+        "grow" => {
+            let root = path_arg(&args, 1)?;
+            let zone_count: u32 = parse(&args, 2, "zone count")?;
+            let current = Store::open(&root, StoreConfig::default(), OpenMode::ReadOnly)?.geometry();
+            let target = DeviceGeometry {
+                zone_count,
+                zone_capacity: current.zone_capacity,
+                block_size: current.block_size,
+                max_open_zones: current.max_open_zones.min(zone_count).max(1),
+            };
+            let mut store = Store::open(&root, StoreConfig::default(), OpenMode::ReadWrite)?;
+            let expansion = store.grow(target)?;
+            println!("grew {} -> {} zones (+{} zones, +{} bytes)", expansion.previous.zone_count, expansion.current.zone_count, expansion.appended_zones, expansion.bytes_added);
+        }
         "workload" => { let root = path_arg(&args, 1)?; let file = path_arg(&args, 2)?; let input = fs::read_to_string(file)?; let mut store = Store::open(&root, StoreConfig::default(), OpenMode::ReadWrite)?; let r = store.run_workload(&input)?; println!("operations={} puts={} gets={} deletes={} reclaims={} bytes={} elapsed_us={} commit={}", r.operations, r.puts, r.gets, r.deletes, r.reclaims, r.bytes_written, r.elapsed.as_micros(), r.final_commit_seq); }
         "fault-put" => { let root = path_arg(&args, 1)?; let key = string_arg(&args, 2, "key")?; let value = string_arg(&args, 3, "value")?; let request = string_arg(&args, 4, "request id")?; let fault = FaultPoint::parse(string_arg(&args, 5, "fault")?).ok_or_else(|| orbitstripe::Error::InvalidArgument("unknown fault".into()))?; let mut store = Store::open(&root, StoreConfig::default(), OpenMode::ReadWrite)?; store.put_with_fault(key, value.as_bytes(), request, fault)?; }
         "help" | "--help" | "-h" => print_help(),
@@ -66,5 +80,5 @@ fn run() -> orbitstripe::Result<()> {
 fn path_arg(args: &[String], index: usize) -> orbitstripe::Result<PathBuf> { Ok(PathBuf::from(string_arg(args, index, "path")?)) }
 fn string_arg<'a>(args: &'a [String], index: usize, name: &str) -> orbitstripe::Result<&'a str> { args.get(index).map(String::as_str).ok_or_else(|| orbitstripe::Error::InvalidArgument(format!("missing {name}"))) }
 fn parse<T: std::str::FromStr>(args: &[String], index: usize, name: &str) -> orbitstripe::Result<T> { string_arg(args, index, name)?.parse().map_err(|_| orbitstripe::Error::InvalidArgument(format!("invalid {name}"))) }
-fn print_help() { println!("OrbitStripe zoned storage simulator\n\n  init ROOT [ZONES CAPACITY BLOCK MAX_OPEN]\n  put ROOT KEY VALUE REQUEST_ID\n  get ROOT KEY\n  delete ROOT KEY REQUEST_ID\n  status ROOT\n  checkpoint ROOT\n  verify ROOT\n  reclaim ROOT\n  workload ROOT FILE\n  fault-put ROOT KEY VALUE REQUEST_ID FAULT"); }
+fn print_help() { println!("OrbitStripe zoned storage simulator\n\n  init ROOT [ZONES CAPACITY BLOCK MAX_OPEN]\n  put ROOT KEY VALUE REQUEST_ID\n  get ROOT KEY\n  delete ROOT KEY REQUEST_ID\n  status ROOT\n  checkpoint ROOT\n  verify ROOT\n  reclaim ROOT\n  grow ROOT ZONES\n  workload ROOT FILE\n  fault-put ROOT KEY VALUE REQUEST_ID FAULT"); }
 

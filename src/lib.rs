@@ -15,5 +15,5 @@ pub mod verify;
 
 pub use crate::error::{Error, Result};
 pub use crate::service::{OpenMode, Store, StoreConfig, StoreStatus};
-pub use crate::types::{DeviceGeometry, Extent, SegmentRecord, ZoneId, ZoneReport, ZoneState};
+pub use crate::types::{DeviceGeometry, Extent, GeometryExpansion, SegmentRecord, ZoneId, ZoneReport, ZoneState};
 

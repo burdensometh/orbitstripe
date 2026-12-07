@@ -2,14 +2,16 @@
 
 use crate::encoding::{atomic_write, checksum64, metadata_error, parse_u32, parse_u64, split_exact};
 use crate::error::{Error, Result};
-use crate::types::{align_up, DeviceGeometry, Extent, FaultPoint, Frame, FrameKind, ScannedFrame, ZoneId, ZoneReport, ZoneState};
+use crate::types::{align_up, DeviceGeometry, Extent, FaultPoint, Frame, FrameKind, GeometryExpansion, ScannedFrame, ZoneId, ZoneReport, ZoneState};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const DEVICE_FILE: &str = "device.bin";
 const ZONE_META_FILE: &str = "zones.meta";
+const GROWTH_INTENT_FILE: &str = "geometry.pending";
 const ZONE_META_MAGIC: &str = "ORBIT-ZONES|2";
+const GROWTH_INTENT_MAGIC: &str = "ORBIT-GROWTH|1";
 const FRAME_MAGIC: &[u8; 8] = b"ORBITF2\0";
 const FRAME_FORMAT: u16 = 2;
 const HEADER_LEN: usize = 64;
@@ -69,6 +71,21 @@ impl ZonedDevice {
     }
 
     pub fn open(root: &Path, read_only: bool) -> Result<Self> {
+        let intent_path = root.join(GROWTH_INTENT_FILE);
+        let intent = if intent_path.exists() { read_growth_intent(&intent_path)? } else { None };
+        if let Some(intent) = &intent {
+            let (persisted, _) = read_zone_meta(&root.join(ZONE_META_FILE))?;
+            if persisted.zone_count < intent.target.zone_count {
+                // A previous expansion did not reach its commit point. Finish
+                // it before any geometry comparison, so a crash mid-resize is
+                // either completely old geometry or completely new geometry.
+                if !read_only { apply_growth(root, intent.target)?; }
+            } else if !read_only {
+                // The metadata already carries the new geometry; the intent
+                // file is a harmless leftover from a crash after the commit.
+                fs::remove_file(&intent_path)?;
+            }
+        }
         let (geometry, zones) = read_zone_meta(&root.join(ZONE_META_FILE))?;
         geometry.validate()?;
         if zones.len() != geometry.zone_count as usize {
@@ -77,8 +94,21 @@ impl ZonedDevice {
         let file = OpenOptions::new().read(true).write(!read_only).open(root.join(DEVICE_FILE))?;
         let actual_len = file.metadata()?.len();
         let expected_len = geometry.total_capacity().unwrap();
-        if actual_len != expected_len {
-            return Err(Error::InvalidState(format!("device length {actual_len} differs from geometry {expected_len}")));
+        if actual_len < expected_len {
+            return Err(Error::InvalidState(format!("device length {actual_len} is shorter than geometry {expected_len}")));
+        }
+        if actual_len > expected_len {
+            // A read-only open after the device file was extended but before
+            // the zone report was replaced can still interpret the old
+            // geometry by ignoring the appended tail.  Any other surplus is
+            // an inconsistency rather than a recoverable growth.
+            let extended_for_pending_growth = intent.as_ref()
+                .and_then(|intent| intent.target.total_capacity())
+                .map(|target_len| target_len == actual_len)
+                .unwrap_or(false);
+            if !(read_only && extended_for_pending_growth) {
+                return Err(Error::InvalidState(format!("device length {actual_len} differs from geometry {expected_len}")));
+            }
         }
         for (expected, report) in zones.iter().enumerate() {
             if report.id as usize != expected { return Err(Error::InvalidState("zone metadata is not ordered".into())); }
@@ -86,6 +116,42 @@ impl ZonedDevice {
             if report.state == ZoneState::Empty && report.write_pointer != 0 { return Err(Error::InvalidState(format!("empty zone {} has nonzero write pointer", report.id))); }
         }
         Ok(Self { root: root.to_path_buf(), file, geometry, zones, read_only })
+    }
+
+    /// Append zones to the device, preserving every existing zone's base,
+    /// generation, and write pointer.  The new zones begin empty.
+    ///
+    /// The operation is crash safe: an intent file is written and synced
+    /// before the device grows, and the zone report is replaced only once the
+    /// file has been extended.  Recovery either rolls forward to the complete
+    /// new geometry or leaves the old geometry fully readable.
+    pub fn grow(&mut self, target: DeviceGeometry, fault: FaultPoint) -> Result<GeometryExpansion> {
+        self.ensure_writable()?;
+        let previous = self.geometry;
+        target.check_growth_from(&previous)?;
+        if !target.appends_zones_to(&previous) {
+            return Err(Error::InvalidGeometry("geometry is unchanged; growth must add zones".into()));
+        }
+        let appended_zones = target.zone_count - previous.zone_count;
+        let bytes_added = u64::from(appended_zones)
+            .checked_mul(target.zone_capacity)
+            .ok_or_else(|| Error::InvalidGeometry("growth capacity overflows".into()))?;
+        write_growth_intent(&self.root, target)?;
+        if fault == FaultPoint::AfterGrowthIntent { return Err(Error::FaultInjected(fault.as_str().into())); }
+        self.file.set_len(target.total_capacity().unwrap())?;
+        self.file.sync_all()?;
+        if fault == FaultPoint::AfterDeviceExtend { return Err(Error::FaultInjected(fault.as_str().into())); }
+        let mut zones = self.zones.clone();
+        zones.reserve(appended_zones as usize);
+        for id in previous.zone_count..target.zone_count {
+            zones.push(ZoneReport { id, state: ZoneState::Empty, write_pointer: 0, generation: 1, reset_count: 0 });
+        }
+        self.geometry = target;
+        self.zones = zones;
+        self.persist_zone_meta()?;
+        fs::remove_file(self.root.join(GROWTH_INTENT_FILE))?;
+        if fault == FaultPoint::AfterGrowthCommit { return Err(Error::FaultInjected(fault.as_str().into())); }
+        Ok(GeometryExpansion { previous, current: target, appended_zones, bytes_added })
     }
 
     pub fn geometry(&self) -> DeviceGeometry { self.geometry }
@@ -389,5 +455,70 @@ fn read_zone_meta(path: &Path) -> Result<(DeviceGeometry, Vec<ZoneReport>)> {
         });
     }
     Ok((geometry, zones))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GrowthIntent { target: DeviceGeometry }
+
+fn write_growth_intent(root: &Path, target: DeviceGeometry) -> Result<()> {
+    let mut body = String::new();
+    body.push_str(GROWTH_INTENT_MAGIC);
+    body.push('\n');
+    body.push_str(&format!("geometry|{}|{}|{}|{}\n", target.zone_count, target.zone_capacity, target.block_size, target.max_open_zones));
+    let checksum = checksum64(body.as_bytes());
+    body.push_str(&format!("checksum|{checksum:016x}\n"));
+    atomic_write(&root.join(GROWTH_INTENT_FILE), body.as_bytes())
+}
+
+fn read_growth_intent(path: &Path) -> Result<Option<GrowthIntent>> {
+    let text = fs::read_to_string(path)?;
+    let mut lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 3 { return Err(metadata_error(path, 0, "growth intent is incomplete")); }
+    let checksum_line = lines.pop().unwrap();
+    let checksum_fields = split_exact(checksum_line, '|', 2).map_err(|e| metadata_error(path, lines.len() + 1, e))?;
+    if checksum_fields[0] != "checksum" { return Err(metadata_error(path, lines.len() + 1, "missing checksum record")); }
+    let expected = u64::from_str_radix(checksum_fields[1], 16).map_err(|_| metadata_error(path, lines.len() + 1, "invalid checksum"))?;
+    let mut body = lines.join("\n"); body.push('\n');
+    let actual = checksum64(body.as_bytes());
+    if expected != actual { return Err(Error::ChecksumMismatch { object: path.display().to_string(), expected, actual }); }
+    if lines[0] != GROWTH_INTENT_MAGIC { return Err(metadata_error(path, 1, "bad growth intent magic")); }
+    let fields = split_exact(lines[1], '|', 5).map_err(|e| metadata_error(path, 2, e))?;
+    if fields[0] != "geometry" { return Err(metadata_error(path, 2, "missing geometry")); }
+    Ok(Some(GrowthIntent {
+        target: DeviceGeometry {
+            zone_count: parse_u32(fields[1], "zone count").map_err(|e| metadata_error(path, 2, e))?,
+            zone_capacity: parse_u64(fields[2], "zone capacity").map_err(|e| metadata_error(path, 2, e))?,
+            block_size: parse_u32(fields[3], "block size").map_err(|e| metadata_error(path, 2, e))?,
+            max_open_zones: parse_u32(fields[4], "max open zones").map_err(|e| metadata_error(path, 2, e))?,
+        },
+    }))
+}
+
+/// Roll a pending growth forward after an interruption.  The new zones are
+/// appended as empty reports; existing zone records are preserved verbatim.
+fn apply_growth(root: &Path, target: DeviceGeometry) -> Result<()> {
+    let (persisted, mut zones) = read_zone_meta(&root.join(ZONE_META_FILE))?;
+    target.check_growth_from(&persisted)?;
+    let device_path = root.join(DEVICE_FILE);
+    let file = OpenOptions::new().read(true).write(true).open(&device_path)?;
+    let target_len = target.total_capacity().unwrap();
+    if file.metadata()?.len() < target_len { file.set_len(target_len)?; file.sync_all()?; }
+    for id in persisted.zone_count..target.zone_count {
+        if zones.len() == id as usize {
+            zones.push(ZoneReport { id, state: ZoneState::Empty, write_pointer: 0, generation: 1, reset_count: 0 });
+        }
+    }
+    let mut body = String::new();
+    body.push_str(ZONE_META_MAGIC);
+    body.push('\n');
+    body.push_str(&format!("geometry|{}|{}|{}|{}\n", target.zone_count, target.zone_capacity, target.block_size, target.max_open_zones));
+    for zone in &zones {
+        body.push_str(&format!("zone|{}|{}|{}|{}|{}\n", zone.id, zone.state.as_str(), zone.write_pointer, zone.generation, zone.reset_count));
+    }
+    let checksum = checksum64(body.as_bytes());
+    body.push_str(&format!("checksum|{checksum:016x}\n"));
+    atomic_write(&root.join(ZONE_META_FILE), body.as_bytes())?;
+    fs::remove_file(root.join(GROWTH_INTENT_FILE))?;
+    Ok(())
 }
 

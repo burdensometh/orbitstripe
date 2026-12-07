@@ -213,6 +213,16 @@ impl Catalog {
 
     pub fn replace_usage(&mut self, usage: BTreeMap<ZoneId, ZoneUsage>) { self.zone_usage = usage; self.mutation_epoch = self.mutation_epoch.saturating_add(1); }
 
+    /// Register empty accounting for zones appended by a device growth.  The
+    /// existing zones keep their usage untouched, so live extents and dead
+    /// byte counters survive the expansion.
+    pub fn extend_zones(&mut self, zone_count: u32) {
+        for zone in 0..zone_count {
+            self.zone_usage.entry(zone).or_default();
+        }
+        self.mutation_epoch = self.mutation_epoch.saturating_add(1);
+    }
+
     fn ensure_new_request(&self, request_id: &str, key: &str) -> Result<()> {
         if request_id.is_empty() { return Err(Error::InvalidArgument("request id must not be empty".into())); }
         if let Some(existing) = self.requests.get(request_id) {

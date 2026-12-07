@@ -29,6 +29,51 @@ impl DeviceGeometry {
         if zone >= self.zone_count { return Err(Error::ZoneNotFound(zone)); }
         self.zone_capacity.checked_mul(u64::from(zone)).ok_or_else(|| Error::InvalidGeometry("zone base overflows".into()))
     }
+
+    /// Check that `self` can be adopted on top of `base` by appending zones.
+    ///
+    /// Expansion is deliberately restricted: the device grows one whole zone
+    /// at a time at the tail, so every existing zone keeps its physical base.
+    /// Any other change would either move already-written frames or invalidate
+    /// frame alignment, and is rejected instead of migrated silently.
+    pub fn check_growth_from(&self, base: &Self) -> Result<()> {
+        if self.zone_capacity != base.zone_capacity {
+            let verb = if self.zone_capacity < base.zone_capacity { "shrinks" } else { "changes" };
+            return Err(Error::InvalidGeometry(format!(
+                "zone capacity {} {} the existing {}; only appending zones is supported",
+                self.zone_capacity, verb, base.zone_capacity
+            )));
+        }
+        if self.block_size != base.block_size {
+            return Err(Error::InvalidGeometry(format!(
+                "block size {} differs from the existing {}; block size changes are rejected",
+                self.block_size, base.block_size
+            )));
+        }
+        if self.zone_count < base.zone_count {
+            return Err(Error::InvalidGeometry(format!(
+                "zone count {} shrinks below the existing {}; shrinking is rejected",
+                self.zone_count, base.zone_count
+            )));
+        }
+        self.validate()
+    }
+
+    /// True when `self` keeps the existing zones in place and appends new ones.
+    pub fn appends_zones_to(&self, base: &Self) -> bool {
+        self.zone_count > base.zone_count
+            && self.zone_capacity == base.zone_capacity
+            && self.block_size == base.block_size
+    }
+}
+
+/// Result of a completed geometry expansion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GeometryExpansion {
+    pub previous: DeviceGeometry,
+    pub current: DeviceGeometry,
+    pub appended_zones: u32,
+    pub bytes_added: u64,
 }
 
 impl Default for DeviceGeometry {
@@ -167,6 +212,9 @@ pub enum FaultPoint {
     AfterRelocateOne,
     BeforeCatalogRelocateCommit,
     BeforeVictimReset,
+    AfterGrowthIntent,
+    AfterDeviceExtend,
+    AfterGrowthCommit,
 }
 
 impl FaultPoint {
@@ -182,6 +230,9 @@ impl FaultPoint {
             "after-relocate-one" => Some(Self::AfterRelocateOne),
             "before-catalog-relocate-commit" => Some(Self::BeforeCatalogRelocateCommit),
             "before-victim-reset" => Some(Self::BeforeVictimReset),
+            "after-growth-intent" => Some(Self::AfterGrowthIntent),
+            "after-device-extend" => Some(Self::AfterDeviceExtend),
+            "after-growth-commit" => Some(Self::AfterGrowthCommit),
             _ => None,
         }
     }
@@ -190,7 +241,8 @@ impl FaultPoint {
             Self::None => "none", Self::AfterJournalPrepare => "after-journal-prepare", Self::AfterFrameHeader => "after-frame-header",
             Self::AfterDeviceSync => "after-device-sync", Self::BeforeJournalCommit => "before-journal-commit", Self::AfterJournalCommit => "after-journal-commit",
             Self::DuringCheckpoint => "during-checkpoint", Self::AfterRelocateOne => "after-relocate-one", Self::BeforeCatalogRelocateCommit => "before-catalog-relocate-commit",
-            Self::BeforeVictimReset => "before-victim-reset",
+            Self::BeforeVictimReset => "before-victim-reset", Self::AfterGrowthIntent => "after-growth-intent",
+            Self::AfterDeviceExtend => "after-device-extend", Self::AfterGrowthCommit => "after-growth-commit",
         }
     }
 }

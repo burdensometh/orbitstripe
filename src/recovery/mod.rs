@@ -217,7 +217,15 @@ impl CheckpointStore {
             block_size: parse_u32(geo[3], "block size").map_err(|e| metadata_error(&self.path, 2, e))?,
             max_open_zones: parse_u32(geo[4], "open limit").map_err(|e| metadata_error(&self.path, 2, e))?,
         };
-        if geometry != expected_geometry { return Err(Error::RecoveryConflict(format!("checkpoint geometry {:?} differs from device {:?}", geometry, expected_geometry))); }
+        // A checkpoint written before a device growth still describes every
+        // existing zone and every logical record; the appended zones simply
+        // have no usage yet.  Accept it when the device only grew.  Shrinking,
+        // capacity changes, and block-size changes remain conflicts.
+        if geometry != expected_geometry {
+            expected_geometry.check_growth_from(&geometry).map_err(|_| {
+                Error::RecoveryConflict(format!("checkpoint geometry {:?} differs from device {:?}", geometry, expected_geometry))
+            })?;
+        }
         let state = split_exact(lines[2], '|', 3).map_err(|e| metadata_error(&self.path, 3, e))?;
         if state[0] != "state" { return Err(metadata_error(&self.path, 3, "missing state record")); }
         let last_commit_seq = parse_u64(state[1], "last commit").map_err(|e| metadata_error(&self.path, 3, e))?;

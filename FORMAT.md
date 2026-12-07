@@ -45,7 +45,20 @@ Relocation writes `relocate-begin`, appends copies outside the victim, writes on
 
 `zones.meta` begins `ORBIT-ZONES|2`, then geometry, one ordered record per zone, and a file checksum. States are `empty`, `open`, `closed`, `full`, and `offline`. `write_pointer` is zone-relative. `generation` starts at one and increases on reset; `reset_count` is diagnostic history.
 
+## Geometry growth
+
+A device may only grow by appending zones at the tail; every existing zone keeps its physical base, generation, and write pointer, and the new zones enter `empty` at generation one. Shrinking the zone count, changing `zone_capacity`, or changing `block_size` is rejected, because each would move or misalign already-written frames.
+
+Growth is crash safe across four durable steps:
+
+1. write and sync `geometry.pending` (`ORBIT-GROWTH|1`, target geometry plus checksum);
+2. extend `device.bin` to the new total capacity and sync it;
+3. replace `zones.meta` with the new geometry and the preserved existing records plus the appended empty records;
+4. remove `geometry.pending`, then checkpoint the catalog at the new geometry.
+
+If the process stops after step 1 or 2, the on-disk zone report still describes the old geometry, so a read-only open serves the old store unchanged (a longer device file is tolerated while the intent exists). Any writable open sees `geometry.pending` and rolls the growth forward before comparing geometries, producing the complete new geometry. If it stops after step 3, the report already carries the new geometry; the leftover intent file is ignored and removed on the next writable open. A checkpoint written before the growth names the smaller geometry; recovery accepts it when the device has only appended zones, and treats shrinking, capacity, or block-size differences as recovery conflicts.
+
 ## Catalog checkpoint
 
-`catalog.chk` begins `ORBIT-CHECKPOINT|2`. It includes geometry, the last committed sequence, mutation epoch, zone accounting, current segment records, and idempotency outcomes. Hex encoding protects arbitrary UTF-8 delimiters without changing identity. The final checksum covers every previous line including newlines.
+`catalog.chk` begins `ORBIT-CHECKPOINT|2`. It includes geometry, the last committed sequence, mutation epoch, zone accounting, current segment records, and idempotency outcomes. Hex encoding protects arbitrary UTF-8 delimiters without changing identity. The final checksum covers every previous line including newlines. A checkpoint whose geometry is smaller than the device is valid when the device grew by appending zones: the checkpoint's segments and usage apply to the existing zones, and appended zones default to empty usage.
 

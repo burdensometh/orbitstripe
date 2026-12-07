@@ -7,7 +7,8 @@ The baseline supports four end-to-end flows:
 - append and read logical segments, including idempotent request replay and durable tombstones;
 - enforce a maximum number of open zones and roll writes at the physical frontier;
 - relocate the live extents of a garbage-heavy zone, publish the new map, and reset the victim;
-- reopen from checkpoint plus journal, scan the device independently, and compare both authorities.
+- reopen from checkpoint plus journal, scan the device independently, and compare both authorities;
+- grow an existing store by appending zones at the tail while keeping old keys, generations, and write pointers readable.
 
 It writes only inside the store directory supplied by the caller. Tests create disposable stores under the operating system's temporary directory. There is no networking, external device discovery, unsafe code, or dependency download.
 
@@ -40,6 +41,10 @@ See [FORMAT.md](FORMAT.md) for byte and commit contracts. In short:
 - `zones.meta` records device-reported state and write pointers. A reset increments the zone generation, invalidating stale extents.
 - `journal.log` records prepare/commit and relocation boundaries as checksummed lines. A final truncated line can be classified during recovery.
 - `catalog.chk` is an atomically replaced snapshot of logical mappings, request outcomes, and per-zone accounting.
+
+## Capacity growth
+
+`grow ROOT ZONES` appends zones to the device tail. Existing zones keep their base offsets, generations, write pointers, and live extents; the appended zones are reportable as `empty`. The same contract applies when a writable `Store::open` is given a wider geometry, so "grow the file, reopen" brings the old data online in place. Only appending zones is accepted: shrinking the zone count, changing `zone_capacity`, or changing `block_size` is rejected. Checkpoints and journal records written under the old numbering remain valid; see [FORMAT.md](FORMAT.md) for the crash-safe staging and the interrupted-growth rule.
 
 ## Fault controls
 
