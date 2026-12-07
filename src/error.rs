@@ -25,6 +25,7 @@ pub enum Error {
     ReclaimUnavailable(String),
     FaultInjected(String),
     ReadOnly(String),
+    VersionConflict { key: String, expected: u64, actual: u64 },
 }
 
 impl Display for Error {
@@ -49,8 +50,14 @@ impl Display for Error {
             Self::ReclaimUnavailable(msg) => write!(f, "no reclaim candidate: {msg}"),
             Self::FaultInjected(name) => write!(f, "fault injected at {name}"),
             Self::ReadOnly(msg) => write!(f, "store is read-only: {msg}"),
+            Self::VersionConflict { key, expected, actual } => write!(f, "version conflict for key {key:?}: conditional commit expected version {expected}, but current version is {actual} (the competing transaction won)"),
         }
     }
+}
+
+impl Error {
+    /// True when a conditional (compare-and-version) commit lost the race.
+    pub fn is_version_conflict(&self) -> bool { matches!(self, Self::VersionConflict { .. }) }
 }
 
 impl std::error::Error for Error {

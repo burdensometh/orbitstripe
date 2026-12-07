@@ -273,6 +273,7 @@ pub struct RecoveryReport {
     pub checkpoint_seq: CommitSeq,
     pub replayed_commits: usize,
     pub ignored_prepares: usize,
+    pub ignored_race_commits: usize,
     pub replayed_relocations: usize,
     pub truncated_journal_tail: Option<String>,
     pub device_frames_checked: usize,
@@ -304,12 +305,12 @@ pub fn recover_catalog(root: &Path, device: &mut ZonedDevice, tolerate_truncated
             JournalRecord::Commit { seq, extent } => {
                 let write = pending.get_mut(&seq).ok_or_else(|| Error::RecoveryConflict(format!("commit {seq} has no prepare")))?;
                 write.extent = Some(extent.clone());
-                match write.kind {
+                let applied = match write.kind {
                     FrameKind::Data | FrameKind::Relocated => catalog.replay_data(write.key.clone(), write.version, seq, write.request_id.clone(), extent)?,
                     FrameKind::Tombstone => catalog.replay_delete(write.key.clone(), write.version, seq, write.request_id.clone(), extent)?,
-                }
+                };
                 pending.remove(&seq);
-                report.replayed_commits += 1;
+                if applied { report.replayed_commits += 1; } else { report.ignored_race_commits += 1; }
             }
             JournalRecord::RelocateBegin { seq, .. } => { relocation_moves.entry(seq).or_default(); }
             JournalRecord::RelocateMove { seq, key, old_extent, new_extent } => relocation_moves.entry(seq).or_default().push((key, old_extent, new_extent)),

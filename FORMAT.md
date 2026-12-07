@@ -24,6 +24,25 @@ Every frame begins at the zone's current write pointer and occupies a multiple o
 
 Key, value, and request ID follow, then zero padding. A relocation preserves the segment version and bytes but uses the relocation transaction's commit sequence. Recovery chooses versions by `(version, commit sequence)`, not by physical location, so moving an old logical value later on disk cannot make it newer.
 
+## Conditional version commits
+
+`put_if_version` / `delete_if_version` (and the `put_conditional`, `put_cas`, `compare_and_put`, `put_with_expected_version`, `delete_conditional`, `delete_cas` aliases) implement compare-and-version submission for races where two calls to the same key start from the same observed version.
+
+- The caller supplies `expected_version`: the logical version it based the write on. `expected_version = 0` means the key has no record at all. A tombstone still occupies its version, so a key deleted at version `N` reports current version `N` and a conditional write based on the pre-delete version loses.
+- The condition is evaluated against the catalog's current version before any journal prepare or device frame is appended. On mismatch the call returns `Error::VersionConflict { key, expected, actual }` and leaves no prepare, frame, commit, request outcome, catalog record, or checkpoint entry for the loser.
+- A winning conditional commit assigns exactly `expected_version + 1` (equivalently `catalog.next_version(key)`), so per-key versions stay contiguous across puts and deletes; a stale delete can win its race but can never skip a version.
+- Request-id idempotency is checked before the version condition. Repeating the request id of a committed winner returns the original `AppendReceipt` with `duplicate = true`, even if the retry carries a stale `expected_version`. Reusing a request id for a different key or operation is rejected.
+- All conditional commits use the unchanged frame v2 and the normal prepare/frame/commit/publish ordering, so a winner is recovered exactly like any other committed transaction.
+
+### Race recovery ordering
+
+Two contenders may leave same-version artifacts on disk (for example an optimistic prepare/frame for a transaction that later loses arbitration). Recovery is driven by the commit log, not by byte offsets or scan order:
+
+1. A prepare without a matching commit is ignored and its complete frame, if any, is an orphan.
+2. Journal `Commit` records are replayed in log (arbitration) order. The first durable commit for a given `(key, version)` publishes that logical version.
+3. A later commit targeting the same `(key, version)` is classified as a lost same-version contender: it is skipped, its request outcome is not registered, and `RecoveryReport.ignored_race_commits` is incremented. The restored value is therefore the journal-arbitration winner even when the loser's frame sits at the lower physical offset or the scan visits frames in the opposite order.
+4. The independent scanner and `verify::rebuild_records` still select candidates by `(version, commit sequence)`; this order-independent rule is what makes a frame relocated or appended out of physical order incapable of changing logical authority.
+
 ## Commit ordering
 
 A foreground write executes:

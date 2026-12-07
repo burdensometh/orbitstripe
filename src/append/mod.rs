@@ -49,6 +49,49 @@ impl<'a> AppendCoordinator<'a> {
         self.commit_frame(frame, fault, true)
     }
 
+    /// Conditional data write (compare-and-version commit).
+    ///
+    /// `expected_version` is the logical version the caller based the write on
+    /// (`0` for a key that must be absent).  The condition is evaluated against
+    /// the catalog's current version before any journal or device byte is
+    /// written, so a losing contender leaves no prepare, frame, commit, request
+    /// outcome, or catalog record behind.  The winning call assigns exactly
+    /// `expected_version + 1`; versions therefore never skip.
+    ///
+    /// A request id that already committed returns its original receipt with
+    /// `duplicate = true`; this idempotency check runs before the version
+    /// condition so a retried winner is never reported as a conflict.
+    pub fn put_if_version(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64, fault: FaultPoint) -> Result<AppendReceipt> {
+        self.validate_input(key, request_id)?;
+        if let Some(outcome) = self.catalog.request_outcome(request_id) {
+            if outcome.key != key || outcome.deleted { return Err(Error::InvalidState(format!("request {request_id} was already used for another operation"))); }
+            return Ok(outcome.receipt(true));
+        }
+        self.catalog.check_expected_version(key, expected_version)?;
+        let version = self.catalog.next_version(key)?;
+        let seq = self.catalog.next_commit_seq()?;
+        let frame = Frame { kind: FrameKind::Data, commit_seq: seq, version, key: key.to_string(), value: value.to_vec(), request_id: request_id.to_string() };
+        self.commit_frame(frame, fault, false)
+    }
+
+    /// Conditional tombstone write.  Deletes participate in the same
+    /// compare-and-version race as puts: a stale `expected_version` loses and
+    /// writes nothing; a winning delete advances the key by exactly one version
+    /// (the tombstone record keeps the version chain contiguous).
+    pub fn delete_if_version(&mut self, key: &str, request_id: &str, expected_version: u64, fault: FaultPoint) -> Result<AppendReceipt> {
+        self.validate_input(key, request_id)?;
+        if self.catalog.lookup_any(key).is_none() { return Err(Error::SegmentNotFound(key.to_string())); }
+        if let Some(outcome) = self.catalog.request_outcome(request_id) {
+            if outcome.key != key || !outcome.deleted { return Err(Error::InvalidState(format!("request {request_id} was already used for another operation"))); }
+            return Ok(outcome.receipt(true));
+        }
+        self.catalog.check_expected_version(key, expected_version)?;
+        let version = self.catalog.next_version(key)?;
+        let seq = self.catalog.next_commit_seq()?;
+        let frame = Frame { kind: FrameKind::Tombstone, commit_seq: seq, version, key: key.to_string(), value: Vec::new(), request_id: request_id.to_string() };
+        self.commit_frame(frame, fault, true)
+    }
+
     pub fn append_relocated(&mut self, source: &Frame, relocation_seq: u64, request_id: String, excluded_zone: ZoneId, fault: FaultPoint) -> Result<crate::types::Extent> {
         let frame = Frame { kind: FrameKind::Relocated, commit_seq: relocation_seq, version: source.version, key: source.key.clone(), value: source.value.clone(), request_id };
         let needed = self.device.frame_physical_len(&frame)?;

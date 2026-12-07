@@ -26,6 +26,9 @@ pub struct Catalog {
     zone_usage: BTreeMap<ZoneId, ZoneUsage>,
     last_commit_seq: CommitSeq,
     mutation_epoch: u64,
+    /// Number of durable same-version race contenders skipped during recovery.
+    /// Transient (not part of a checkpoint snapshot).
+    ignored_race_commits: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,8 +44,10 @@ impl Catalog {
     pub fn new(zone_count: u32) -> Self {
         let mut zone_usage = BTreeMap::new();
         for zone in 0..zone_count { zone_usage.insert(zone, ZoneUsage::default()); }
-        Self { records: BTreeMap::new(), requests: HashMap::new(), zone_usage, last_commit_seq: 0, mutation_epoch: 0 }
+        Self { records: BTreeMap::new(), requests: HashMap::new(), zone_usage, last_commit_seq: 0, mutation_epoch: 0, ignored_race_commits: 0 }
     }
+
+    pub fn ignored_race_commits(&self) -> u64 { self.ignored_race_commits }
 
     pub fn from_snapshot(snapshot: CatalogSnapshot, zone_count: u32) -> Result<Self> {
         let mut catalog = Self::new(zone_count);
@@ -92,6 +97,29 @@ impl Catalog {
 
     pub fn lookup_any(&self, key: &str) -> Option<&SegmentRecord> { self.records.get(key) }
     pub fn request_outcome(&self, request_id: &str) -> Option<&RequestOutcome> { self.requests.get(request_id) }
+
+    /// Current logical version of a key, including tombstone records.
+    /// Returns `0` when the key has never been written.  Versions are never
+    /// reused or skipped: every put/delete advances the per-key version by one.
+    pub fn current_version(&self, key: &str) -> u64 {
+        self.records.get(key).map(|record| record.version).unwrap_or(0)
+    }
+
+    /// Evaluate a conditional-commit precondition against the current catalog.
+    ///
+    /// `expected_version == 0` means the caller observed the key as absent and
+    /// therefore requires the first logical version (`1`).  A deleted key still
+    /// occupies its version (its tombstone), so a stale expectation loses the
+    /// race instead of skipping ahead.
+    pub fn check_expected_version(&self, key: &str, expected_version: u64) -> Result<()> {
+        let actual = self.current_version(key);
+        if actual == expected_version {
+            Ok(())
+        } else {
+            Err(Error::VersionConflict { key: key.to_string(), expected: expected_version, actual })
+        }
+    }
+
     pub fn next_version(&self, key: &str) -> Result<u64> {
         self.records.get(key).map(|r| r.version.checked_add(1).ok_or_else(|| Error::InvalidState("segment version exhausted".into()))).unwrap_or(Ok(1))
     }
@@ -124,30 +152,54 @@ impl Catalog {
         Ok(AppendReceipt { key, version, commit_seq, extent: None, duplicate: false })
     }
 
-    pub fn replay_data(&mut self, key: String, version: u64, commit_seq: CommitSeq, request_id: String, extent: Extent) -> Result<()> {
+    /// Replay a committed data frame during recovery.
+    ///
+    /// Returns `Ok(true)` when the commit became (or was already accounted for
+    /// by) the catalog state, and `Ok(false)` when it was classified as the
+    /// losing contender of a same-version race and skipped.  Race resolution
+    /// follows journal/arbitration order: the first durable commit for a given
+    /// logical version is the conditional winner; physical frame offsets and
+    /// scan order never influence the choice.
+    pub fn replay_data(&mut self, key: String, version: u64, commit_seq: CommitSeq, request_id: String, extent: Extent) -> Result<bool> {
         if let Some(existing) = self.requests.get(&request_id) {
-            if existing.key == key && existing.version == version && existing.commit_seq == commit_seq { return Ok(()); }
+            if existing.key == key && existing.version == version && existing.commit_seq == commit_seq { return Ok(true); }
             return Err(Error::RecoveryConflict(format!("request {request_id} has conflicting outcomes")));
         }
         if commit_seq <= self.last_commit_seq {
-            if self.records.get(&key).map(|r| r.version >= version).unwrap_or(false) { return Ok(()); }
+            if self.records.get(&key).map(|r| r.version >= version).unwrap_or(false) { return Ok(true); }
             return Err(Error::RecoveryConflict(format!("commit {commit_seq} predates catalog but changes {key}")));
         }
+        if self.is_losing_same_version_contender(&key, version) { return Ok(false); }
         self.publish_data(key, version, commit_seq, request_id, extent)?;
-        Ok(())
+        Ok(true)
     }
 
-    pub fn replay_delete(&mut self, key: String, version: u64, commit_seq: CommitSeq, request_id: String, tombstone: Extent) -> Result<()> {
+    pub fn replay_delete(&mut self, key: String, version: u64, commit_seq: CommitSeq, request_id: String, tombstone: Extent) -> Result<bool> {
         if let Some(existing) = self.requests.get(&request_id) {
-            if existing.key == key && existing.version == version && existing.commit_seq == commit_seq && existing.deleted { return Ok(()); }
+            if existing.key == key && existing.version == version && existing.commit_seq == commit_seq && existing.deleted { return Ok(true); }
             return Err(Error::RecoveryConflict(format!("request {request_id} has conflicting outcomes")));
         }
         if commit_seq <= self.last_commit_seq {
-            if self.records.get(&key).map(|r| r.version >= version).unwrap_or(false) { return Ok(()); }
+            if self.records.get(&key).map(|r| r.version >= version).unwrap_or(false) { return Ok(true); }
             return Err(Error::RecoveryConflict(format!("delete {commit_seq} predates catalog but changes {key}")));
         }
+        if self.is_losing_same_version_contender(&key, version) { return Ok(false); }
         self.publish_delete(key, version, commit_seq, request_id, &tombstone)?;
-        Ok(())
+        Ok(true)
+    }
+
+    /// A durable commit targets a logical version the key already occupies:
+    /// two conditional transactions were launched from the same base version.
+    /// The catalog already holds the first-arrived (arbitration-winning)
+    /// commit, so the incoming one is the loser and must not leave a readable
+    /// record or advance the version chain.
+    fn is_losing_same_version_contender(&mut self, key: &str, version: u64) -> bool {
+        if self.records.get(key).map(|r| r.version == version).unwrap_or(false) {
+            self.ignored_race_commits = self.ignored_race_commits.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn commit_relocations(&mut self, commit_seq: CommitSeq, moves: &[(String, Extent, Extent)]) -> Result<()> {

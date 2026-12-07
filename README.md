@@ -32,6 +32,22 @@ cargo run --offline -- verify /tmp/orbit-demo
 
 `put` and `delete` require a caller-supplied request ID. Repeating an already committed request returns the original extent without consuming more device space. Reusing it for a different operation is rejected.
 
+## Conditional version commits
+
+When two writes to the same key may start from the same observed version, use the compare-and-version entry points:
+
+```rust
+let seed = store.put("tenant/a", b"v1", "req-seed")?;            // version 1
+let win = store.put_if_version("tenant/a", b"v2", "req-win", seed.version)?; // expects 1 -> version 2
+let lose = store.put_if_version("tenant/a", b"v2-race", "req-lose", 1);       // Err(VersionConflict)
+let retry = store.put_if_version("tenant/a", b"v2", "req-win", 999)?;         // duplicate of the winner
+let del = store.delete_if_version("tenant/a", "req-del", win.version)?;       // tombstone at version 3
+```
+
+`expected_version = 0` requires the key to be absent. The condition is checked before any durable write, so a losing contender leaves no readable record; only one call becomes the next logical version, versions never skip (tombstones occupy their version too), and a retried winning request returns its original receipt. The CLI exposes the same flow as `put-if-version ROOT KEY VALUE REQUEST_ID EXPECTED_VERSION` and `delete-if-version ROOT KEY REQUEST_ID EXPECTED_VERSION` (with `put-conditional`/`put-cas` and `delete-conditional`/`delete-cas` aliases), plus `version ROOT KEY`.
+
+After reopen, recovery replays the commit log in arbitration order and resolves same-version contenders to the first durable conditional winner; physical frame order never decides the result. See [FORMAT.md](FORMAT.md#conditional-version-commits) for the byte and recovery contracts.
+
 ## Persistent files
 
 See [FORMAT.md](FORMAT.md) for byte and commit contracts. In short:

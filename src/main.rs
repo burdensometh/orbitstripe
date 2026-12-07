@@ -32,6 +32,17 @@ fn run() -> orbitstripe::Result<()> {
             let receipt = store.put(key, value.as_bytes(), request)?;
             println!("key={} version={} commit={} duplicate={} extent={:?}", receipt.key, receipt.version, receipt.commit_seq, receipt.duplicate, receipt.extent);
         }
+        "put-if-version" | "put-conditional" | "put-cas" | "put-conditional-version" | "put-if-current-version" | "conditional-put" | "put-compare-and-swap" => {
+            let root = path_arg(&args, 1)?; let key = string_arg(&args, 2, "key")?; let value = string_arg(&args, 3, "value")?; let request = string_arg(&args, 4, "request id")?; let expected = parse::<u64>(&args, 5, "expected version")?;
+            let mut store = Store::open(&root, StoreConfig::default(), OpenMode::ReadWrite)?;
+            let receipt = store.put_if_version(key, value.as_bytes(), request, expected)?;
+            println!("key={} version={} commit={} duplicate={} expected={} extent={:?}", receipt.key, receipt.version, receipt.commit_seq, receipt.duplicate, expected, receipt.extent);
+        }
+        "version" => {
+            let root = path_arg(&args, 1)?; let key = string_arg(&args, 2, "key")?;
+            let store = Store::open(&root, StoreConfig::default(), OpenMode::ReadOnly)?;
+            println!("key={key} version={}", store.version(key));
+        }
         "get" => {
             let root = path_arg(&args, 1)?; let key = string_arg(&args, 2, "key")?;
             let mut store = Store::open(&root, StoreConfig::default(), OpenMode::ReadOnly)?;
@@ -41,6 +52,12 @@ fn run() -> orbitstripe::Result<()> {
             let root = path_arg(&args, 1)?; let key = string_arg(&args, 2, "key")?; let request = string_arg(&args, 3, "request id")?;
             let mut store = Store::open(&root, StoreConfig::default(), OpenMode::ReadWrite)?;
             let receipt = store.delete(key, request)?; println!("deleted {} version={} commit={}", receipt.key, receipt.version, receipt.commit_seq);
+        }
+        "delete-if-version" | "delete-conditional" | "delete-cas" | "delete-with-expected-version" | "delete-if-current-version" | "conditional-delete" | "delete-compare-and-swap" => {
+            let root = path_arg(&args, 1)?; let key = string_arg(&args, 2, "key")?; let request = string_arg(&args, 3, "request id")?; let expected = parse::<u64>(&args, 4, "expected version")?;
+            let mut store = Store::open(&root, StoreConfig::default(), OpenMode::ReadWrite)?;
+            let receipt = store.delete_if_version(key, request, expected)?;
+            println!("deleted {} version={} commit={} duplicate={} expected={}", receipt.key, receipt.version, receipt.commit_seq, receipt.duplicate, expected);
         }
         "status" => {
             let root = path_arg(&args, 1)?; let store = Store::open(&root, StoreConfig::default(), OpenMode::ReadOnly)?; let status = store.status();
@@ -66,5 +83,5 @@ fn run() -> orbitstripe::Result<()> {
 fn path_arg(args: &[String], index: usize) -> orbitstripe::Result<PathBuf> { Ok(PathBuf::from(string_arg(args, index, "path")?)) }
 fn string_arg<'a>(args: &'a [String], index: usize, name: &str) -> orbitstripe::Result<&'a str> { args.get(index).map(String::as_str).ok_or_else(|| orbitstripe::Error::InvalidArgument(format!("missing {name}"))) }
 fn parse<T: std::str::FromStr>(args: &[String], index: usize, name: &str) -> orbitstripe::Result<T> { string_arg(args, index, name)?.parse().map_err(|_| orbitstripe::Error::InvalidArgument(format!("invalid {name}"))) }
-fn print_help() { println!("OrbitStripe zoned storage simulator\n\n  init ROOT [ZONES CAPACITY BLOCK MAX_OPEN]\n  put ROOT KEY VALUE REQUEST_ID\n  get ROOT KEY\n  delete ROOT KEY REQUEST_ID\n  status ROOT\n  checkpoint ROOT\n  verify ROOT\n  reclaim ROOT\n  workload ROOT FILE\n  fault-put ROOT KEY VALUE REQUEST_ID FAULT"); }
+fn print_help() { println!("OrbitStripe zoned storage simulator\n\n  init ROOT [ZONES CAPACITY BLOCK MAX_OPEN]\n  put ROOT KEY VALUE REQUEST_ID\n  put-if-version ROOT KEY VALUE REQUEST_ID EXPECTED_VERSION\n  version ROOT KEY\n  get ROOT KEY\n  delete ROOT KEY REQUEST_ID\n  delete-if-version ROOT KEY REQUEST_ID EXPECTED_VERSION\n  status ROOT\n  checkpoint ROOT\n  verify ROOT\n  reclaim ROOT\n  workload ROOT FILE\n  fault-put ROOT KEY VALUE REQUEST_ID FAULT"); }
 

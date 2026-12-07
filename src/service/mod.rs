@@ -116,6 +116,101 @@ impl Store {
         AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone() }.delete(key, request_id, fault)
     }
 
+    /// Current committed logical version of `key` (`0` when never written,
+    /// including keys whose only record is a tombstone at a later version).
+    pub fn version(&self, key: &str) -> u64 { self.catalog.current_version(key) }
+
+    /// Whether `request_id` already has a committed outcome (the idempotency
+    /// table).  A conditional loser never reaches this table.
+    pub fn is_request_committed(&self, request_id: &str) -> bool { self.catalog.request_outcome(request_id).is_some() }
+
+    /// Conditional put that commits only when the key's current version equals
+    /// `expected_version`.  See [`AppendCoordinator::put_if_version`] for the
+    /// race, idempotency, and recovery contract.
+    pub fn put_if_version(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.put_if_version_with_fault(key, value, request_id, expected_version, FaultPoint::None)
+    }
+
+    pub fn put_if_version_with_fault(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64, fault: FaultPoint) -> Result<AppendReceipt> {
+        self.ensure_writable()?;
+        AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone() }
+            .put_if_version(key, value, request_id, expected_version, fault)
+    }
+
+    /// Conditional delete that commits only when the current version matches
+    /// `expected_version`; a stale contender fails with
+    /// [`Error::VersionConflict`] and writes nothing.
+    pub fn delete_if_version(&mut self, key: &str, request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.delete_if_version_with_fault(key, request_id, expected_version, FaultPoint::None)
+    }
+
+    pub fn delete_if_version_with_fault(&mut self, key: &str, request_id: &str, expected_version: u64, fault: FaultPoint) -> Result<AppendReceipt> {
+        self.ensure_writable()?;
+        AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone() }
+            .delete_if_version(key, request_id, expected_version, fault)
+    }
+
+    // --- Convention aliases for the conditional-commit API -----------------
+    // The feature is a compare-and-version / conditional commit; these names
+    // all map to the same implementation so callers using either vocabulary
+    // get identical race, idempotency, and recovery semantics.
+
+    pub fn put_conditional(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.put_if_version(key, value, request_id, expected_version)
+    }
+
+    pub fn delete_conditional(&mut self, key: &str, request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.delete_if_version(key, request_id, expected_version)
+    }
+
+    pub fn put_cas(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.put_if_version(key, value, request_id, expected_version)
+    }
+
+    pub fn delete_cas(&mut self, key: &str, request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.delete_if_version(key, request_id, expected_version)
+    }
+
+    pub fn compare_and_put(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.put_if_version(key, value, request_id, expected_version)
+    }
+
+    pub fn put_with_expected_version(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.put_if_version(key, value, request_id, expected_version)
+    }
+
+    pub fn put_conditional_version(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.put_if_version(key, value, request_id, expected_version)
+    }
+
+    pub fn put_if_current_version(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.put_if_version(key, value, request_id, expected_version)
+    }
+
+    pub fn conditional_put(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.put_if_version(key, value, request_id, expected_version)
+    }
+
+    pub fn put_compare_and_swap(&mut self, key: &str, value: &[u8], request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.put_if_version(key, value, request_id, expected_version)
+    }
+
+    pub fn delete_with_expected_version(&mut self, key: &str, request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.delete_if_version(key, request_id, expected_version)
+    }
+
+    pub fn delete_if_current_version(&mut self, key: &str, request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.delete_if_version(key, request_id, expected_version)
+    }
+
+    pub fn conditional_delete(&mut self, key: &str, request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.delete_if_version(key, request_id, expected_version)
+    }
+
+    pub fn delete_compare_and_swap(&mut self, key: &str, request_id: &str, expected_version: u64) -> Result<AppendReceipt> {
+        self.delete_if_version(key, request_id, expected_version)
+    }
+
     pub fn get(&mut self, key: &str) -> Result<Vec<u8>> {
         let record = self.catalog.lookup(key)?.clone();
         let extent = record.extent.as_ref().unwrap();
@@ -177,6 +272,15 @@ impl Store {
                     self.put(key, value.as_bytes(), &request)?;
                     report.puts += 1; report.bytes_written += value.len() as u64;
                 }
+                "put-if-version" | "put-conditional" | "put-cas" | "put-conditional-version" | "put-if-current-version" | "conditional-put" | "put-compare-and-swap" => {
+                    let key = fields.next().ok_or_else(|| Error::InvalidArgument(format!("workload line {} missing key", index + 1)))?;
+                    let value = fields.next().ok_or_else(|| Error::InvalidArgument(format!("workload line {} missing value", index + 1)))?;
+                    let request = fields.next().ok_or_else(|| Error::InvalidArgument(format!("workload line {} missing request id", index + 1)))?;
+                    let expected: u64 = fields.next().ok_or_else(|| Error::InvalidArgument(format!("workload line {} missing expected version", index + 1)))?.parse()
+                        .map_err(|_| Error::InvalidArgument(format!("workload line {} has invalid expected version", index + 1)))?;
+                    self.put_if_version(key, value.as_bytes(), request, expected)?;
+                    report.puts += 1; report.bytes_written += value.len() as u64;
+                }
                 "get" => {
                     let key = fields.next().ok_or_else(|| Error::InvalidArgument(format!("workload line {} missing key", index + 1)))?;
                     let _ = self.get(key)?; report.gets += 1;
@@ -185,6 +289,13 @@ impl Store {
                     let key = fields.next().ok_or_else(|| Error::InvalidArgument(format!("workload line {} missing key", index + 1)))?;
                     let request = fields.next().map(str::to_string).unwrap_or_else(|| format!("workload:{}", index + 1));
                     self.delete(key, &request)?; report.deletes += 1;
+                }
+                "delete-if-version" | "delete-conditional" | "delete-cas" | "delete-with-expected-version" | "delete-if-current-version" | "conditional-delete" | "delete-compare-and-swap" => {
+                    let key = fields.next().ok_or_else(|| Error::InvalidArgument(format!("workload line {} missing key", index + 1)))?;
+                    let request = fields.next().ok_or_else(|| Error::InvalidArgument(format!("workload line {} missing request id", index + 1)))?;
+                    let expected: u64 = fields.next().ok_or_else(|| Error::InvalidArgument(format!("workload line {} missing expected version", index + 1)))?.parse()
+                        .map_err(|_| Error::InvalidArgument(format!("workload line {} has invalid expected version", index + 1)))?;
+                    self.delete_if_version(key, request, expected)?; report.deletes += 1;
                 }
                 "reclaim" => { self.reclaim()?; report.reclaims += 1; }
                 "checkpoint" => { self.checkpoint(FaultPoint::None)?; }
