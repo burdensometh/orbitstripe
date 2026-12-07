@@ -2,6 +2,7 @@
 
 use crate::append::{AppendCoordinator, AppendPolicy};
 use crate::catalog::Catalog;
+use crate::degraded::{self, DegradedReport};
 use crate::device::ZonedDevice;
 use crate::error::{Error, Result};
 use crate::reclaim::{self, ReclaimPolicy, ReclaimReport};
@@ -64,6 +65,7 @@ pub struct Store {
     config: StoreConfig,
     mode: OpenMode,
     recovery_report: RecoveryReport,
+    degraded_report: Option<DegradedReport>,
 }
 
 impl Store {
@@ -73,7 +75,7 @@ impl Store {
         let device = ZonedDevice::create(root, config.geometry)?;
         let journal = Journal::create(root)?;
         let catalog = Catalog::new(config.geometry.zone_count);
-        let mut store = Self { root: root.to_path_buf(), device, catalog, journal, config, mode: OpenMode::ReadWrite, recovery_report: RecoveryReport::default() };
+        let mut store = Self { root: root.to_path_buf(), device, catalog, journal, config, mode: OpenMode::ReadWrite, recovery_report: RecoveryReport::default(), degraded_report: None };
         store.checkpoint(FaultPoint::None)?;
         Ok(store)
     }
@@ -85,24 +87,73 @@ impl Store {
         if config.geometry != DeviceGeometry::default() && config.geometry != geometry {
             return Err(Error::InvalidGeometry(format!("configured {:?} differs from persisted {:?}", config.geometry, geometry)));
         }
-        let recovery = recover_catalog(root, &mut device, config.tolerate_truncated_journal_tail);
-        let (catalog, recovery_report) = match recovery {
-            Ok(value) => value,
-            Err(err) if mode == OpenMode::DegradedReadOnly => {
-                let checkpoint = CheckpointStore::new(root).load(geometry)?.ok_or_else(|| Error::RecoveryConflict(format!("degraded open has no valid checkpoint: {err}")))?;
-                (Catalog::from_snapshot(checkpoint, geometry.zone_count)?, RecoveryReport { checkpoint_loaded: true, truncated_journal_tail: Some(err.to_string()), ..RecoveryReport::default() })
-            }
-            Err(err) => return Err(err),
-        };
-        let journal = Journal::open(root, read_only)?;
         let mut effective = config;
         effective.geometry = geometry;
-        Ok(Self { root: root.to_path_buf(), device, catalog, journal, config: effective, mode, recovery_report })
+
+        match mode {
+            OpenMode::DegradedReadOnly => {
+                // Explainable checkpoint-only degradation: never fail merely because
+                // the journal tail is damaged; the report carries the full diagnosis.
+                let (report, catalog) = degraded::diagnose_open(root)?;
+                let journal = Journal::open(root, true)?;
+                let mut recovery_report = RecoveryReport::default();
+                recovery_report.checkpoint_loaded = report.checkpoint.present || report.checkpoint.valid;
+                recovery_report.checkpoint_seq = report.checkpoint.seq;
+                recovery_report.replayed_commits = report.replay.replayed_commits;
+                recovery_report.replayed_relocations = report.replay.replayed_relocations;
+                recovery_report.ignored_prepares = report.replay.ignored_prepares;
+                recovery_report.device_frames_checked = report.replay.device_frames_checked;
+                recovery_report.orphan_frames = report.replay.orphan_frames;
+                recovery_report.truncated_journal_tail = report.boundary.as_ref().map(|b| {
+                    format!("{} at line {} byte_offset {}: {}", b.kind.as_str(), b.line, b.byte_offset, b.reason)
+                });
+                Ok(Self { root: root.to_path_buf(), device, catalog, journal, config: effective, mode, recovery_report, degraded_report: Some(report) })
+            }
+            OpenMode::ReadOnly => {
+                let (catalog, recovery_report) = recover_catalog(root, &mut device, effective.tolerate_truncated_journal_tail)?;
+                let journal = Journal::open(root, true)?;
+                Ok(Self { root: root.to_path_buf(), device, catalog, journal, config: effective, mode, recovery_report, degraded_report: None })
+            }
+            OpenMode::ReadWrite => {
+                // A write-capable open is a safety boundary: the journal must parse
+                // strictly and device frames / catalog / commit records must correspond
+                // uniquely.  A damaged tail or unresolved ambiguity refuses the open so
+                // that an append cannot concatenate onto a torn fragment.  Operators
+                // diagnose with DegradedReadOnly, repair the tail, and reconcile.
+                let recovered = recover_catalog(root, &mut device, false);
+                let (catalog, recovery_report) = match recovered {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return Err(Error::RecoveryConflict(format!(
+                            "refusing ReadWrite open for {} because strict journal recovery failed: {error}; \
+                             open with OpenMode::DegradedReadOnly (or run `orbitstripe degraded {}`) to see the truncation \
+                             boundary, affected requests and trustworthy keys, then run `orbitstripe repair-journal {}` \
+                             and `orbitstripe reconcile {}`; write service stays disabled until the three authorities correspond uniquely",
+                            root.display(), root.display(), root.display(), root.display()
+                        )));
+                    }
+                };
+                let blockers = degraded::read_write_gate(root, &mut device, &catalog, &recovery_report)?;
+                if !blockers.is_empty() {
+                    return Err(Error::RecoveryConflict(format!(
+                        "refusing ReadWrite open for {}: {} correspondence blocker(s); open with OpenMode::DegradedReadOnly \
+                         (or run `orbitstripe degraded {}`) for the boundary/affected-request/trustworthy-key report, \
+                         then `orbitstripe repair-journal {}` and `orbitstripe reconcile {}`; the store stays degraded \
+                         until device frames, catalog and commit records correspond uniquely. First blocker: {}",
+                        root.display(), blockers.len(), root.display(), root.display(), root.display(), blockers[0]
+                    )));
+                }
+                let journal = Journal::open(root, false)?;
+                Ok(Self { root: root.to_path_buf(), device, catalog, journal, config: effective, mode, recovery_report, degraded_report: None })
+            }
+        }
     }
 
     pub fn root(&self) -> &Path { &self.root }
     pub fn mode(&self) -> OpenMode { self.mode }
     pub fn recovery_report(&self) -> &RecoveryReport { &self.recovery_report }
+    /// Full explainable degradation report when opened as [`OpenMode::DegradedReadOnly`].
+    pub fn degraded_report(&self) -> Option<&DegradedReport> { self.degraded_report.as_ref() }
 
     pub fn put(&mut self, key: &str, value: &[u8], request_id: &str) -> Result<AppendReceipt> { self.put_with_fault(key, value, request_id, FaultPoint::None) }
     pub fn put_with_fault(&mut self, key: &str, value: &[u8], request_id: &str, fault: FaultPoint) -> Result<AppendReceipt> {
@@ -200,7 +251,19 @@ impl Store {
     pub fn mark_zone_offline(&mut self, zone: u32) -> Result<()> { self.ensure_writable()?; self.device.mark_offline(zone) }
 
     fn ensure_writable(&self) -> Result<()> {
-        if self.mode != OpenMode::ReadWrite { Err(Error::ReadOnly(format!("open mode is {:?}", self.mode))) } else { Ok(()) }
+        if self.mode == OpenMode::ReadWrite { return Ok(()); }
+        match self.mode {
+            OpenMode::DegradedReadOnly => {
+                let detail = self.degraded_report.as_ref().map(|report| report.headline.clone())
+                    .unwrap_or_else(|| "journal tail or authority correspondence is damaged".to_string());
+                Err(Error::ReadOnly(format!(
+                    "store is in explainable degraded read-only mode: {detail}; all writes, checkpoints and reclaims are rejected; \
+                     repair the journal and run reconciliation before reopening ReadWrite"
+                )))
+            }
+            OpenMode::ReadOnly => Err(Error::ReadOnly("open mode is ReadOnly".into())),
+            OpenMode::ReadWrite => Ok(()),
+        }
     }
 }
 

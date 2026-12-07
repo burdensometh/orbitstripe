@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const JOURNAL_FILE: &str = "journal.log";
+pub(crate) const JOURNAL_FILE: &str = "journal.log";
 const CHECKPOINT_FILE: &str = "catalog.chk";
 const JOURNAL_MAGIC: &str = "ORBIT-JOURNAL|2";
 const CHECKPOINT_MAGIC: &str = "ORBIT-CHECKPOINT|2";
@@ -165,6 +165,145 @@ fn read_journal(path: &Path, tolerate_truncated_tail: bool) -> Result<JournalRea
     Ok(result)
 }
 
+/// Classification of the first unparseable region of a journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalDamageKind {
+    /// The final line is missing its terminating newline (a torn append).
+    TruncatedLine,
+    /// A complete line carries a checksum that does not match its body.
+    ChecksumMismatch,
+    /// The checksum is valid but the record body cannot be decoded.
+    MalformedRecord,
+    /// The magic first line is missing or wrong.
+    BadMagic,
+    /// The file is not valid UTF-8 at the reported offset.
+    NotUtf8,
+}
+
+impl JournalDamageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TruncatedLine => "truncated-line",
+            Self::ChecksumMismatch => "checksum-mismatch",
+            Self::MalformedRecord => "malformed-record",
+            Self::BadMagic => "bad-magic",
+            Self::NotUtf8 => "not-utf8",
+        }
+    }
+}
+
+/// Exact location of the first damaged journal region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalBoundary {
+    /// 1-based line number at which the damaged region starts (0 for byte-level damage).
+    pub line: usize,
+    /// File offset where the damaged region starts; this is also the length of the
+    /// prefix covered by fully valid lines.
+    pub byte_offset: u64,
+    /// True when the damaged region reaches end-of-file, i.e. the damage is a tail
+    /// fragment that can be removed by a single truncation at `byte_offset`.
+    pub reaches_eof: bool,
+    pub kind: JournalDamageKind,
+    pub reason: String,
+}
+
+/// A line-oriented journal diagnosis that keeps the precise truncation boundary and
+/// every record from the valid prefix (even when the tail is damaged).
+#[derive(Clone, Debug)]
+pub struct JournalDiagnosis {
+    pub path: PathBuf,
+    pub file_len: u64,
+    pub valid_bytes: u64,
+    pub records: Vec<JournalRecord>,
+    pub boundary: Option<JournalBoundary>,
+    /// Raw bytes from `boundary.byte_offset` to EOF (empty when the journal is healthy).
+    pub tail_bytes: Vec<u8>,
+}
+
+/// Parse the journal without tolerating damage, recording the first boundary precisely.
+/// Unlike [`read_journal`] this never drops the valid prefix and never folds a bad
+/// final line into a vague error string.
+pub fn diagnose_journal(path: &Path) -> Result<JournalDiagnosis> {
+    let bytes = fs::read(path)?;
+    let file_len = bytes.len() as u64;
+    let mut diagnosis = JournalDiagnosis {
+        path: path.to_path_buf(), file_len, valid_bytes: 0, records: Vec::new(), boundary: None, tail_bytes: Vec::new(),
+    };
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            let offset = error.valid_up_to() as u64;
+            diagnosis.boundary = Some(JournalBoundary {
+                line: 0, byte_offset: offset, reaches_eof: true, kind: JournalDamageKind::NotUtf8,
+                reason: format!("journal is not UTF-8 near byte {offset}: {error}"),
+            });
+            diagnosis.tail_bytes = bytes[offset as usize..].to_vec();
+            return Ok(diagnosis);
+        }
+    };
+    let mut cursor = 0u64;
+    for (index, raw) in text.split_inclusive('\n').enumerate() {
+        let start = cursor;
+        cursor += raw.len() as u64;
+        let reaches_eof = cursor == file_len;
+        let complete = raw.ends_with('\n');
+        let line = raw.trim_end_matches('\n').trim_end_matches('\r');
+        let line_no = index + 1;
+        let damage = |kind: JournalDamageKind, reason: String, diagnosis: &mut JournalDiagnosis| {
+            diagnosis.boundary = Some(JournalBoundary { line: line_no, byte_offset: start, reaches_eof, kind, reason });
+            diagnosis.tail_bytes = bytes[start as usize..].to_vec();
+        };
+        if index == 0 {
+            if line != JOURNAL_MAGIC {
+                damage(JournalDamageKind::BadMagic, "bad journal magic".into(), &mut diagnosis);
+                break;
+            }
+            diagnosis.valid_bytes = cursor;
+            continue;
+        }
+        if line.is_empty() {
+            diagnosis.valid_bytes = cursor;
+            continue;
+        }
+        if !complete {
+            damage(JournalDamageKind::TruncatedLine, format!("truncated journal line {line_no}: no terminating newline"), &mut diagnosis);
+            break;
+        }
+        let Some((body, expected_hex)) = line.rsplit_once('|') else {
+            damage(JournalDamageKind::MalformedRecord, format!("journal line {line_no} has no checksum field"), &mut diagnosis);
+            break;
+        };
+        let Ok(expected) = u64::from_str_radix(expected_hex, 16) else {
+            damage(JournalDamageKind::MalformedRecord, format!("journal line {line_no} has an invalid checksum value {expected_hex:?}"), &mut diagnosis);
+            break;
+        };
+        let actual = checksum64(body.as_bytes());
+        if expected != actual {
+            damage(
+                JournalDamageKind::ChecksumMismatch,
+                format!("journal line {line_no} record checksum mismatch: expected {expected:016x}, got {actual:016x}"),
+                &mut diagnosis,
+            );
+            break;
+        }
+        match JournalRecord::decode(body) {
+            Ok(record) => diagnosis.records.push(record),
+            Err(reason) => {
+                damage(JournalDamageKind::MalformedRecord, format!("journal line {line_no} decode failed: {reason}"), &mut diagnosis);
+                break;
+            }
+        }
+        diagnosis.valid_bytes = cursor;
+    }
+    if diagnosis.boundary.is_none() && file_len == 0 {
+        diagnosis.boundary = Some(JournalBoundary {
+            line: 1, byte_offset: 0, reaches_eof: true, kind: JournalDamageKind::BadMagic,
+            reason: "journal is empty; missing ORBIT-JOURNAL|2 magic".into(),
+        });
+    }
+    Ok(diagnosis)
+}
+
 #[derive(Clone, Debug)]
 pub struct CheckpointStore { path: PathBuf }
 
@@ -295,40 +434,56 @@ pub fn recover_catalog(root: &Path, device: &mut ZonedDevice, tolerate_truncated
     let journal = Journal::open(root, true)?;
     let read = journal.records(tolerate_truncated_tail)?;
     report.truncated_journal_tail = read.truncated_tail;
+    apply_journal_records(&mut catalog, device, &read.records, report.checkpoint_seq, &mut report)?;
+    Ok((catalog, report))
+}
+
+/// Replay the already-parsed journal records newer than `checkpoint_seq` into a
+/// catalog and cross-check every referenced extent against the device scan.
+///
+/// This is the shared replay core used by ordinary recovery, the degraded diagnosis
+/// dry-run (valid prefix only), and the post-repair reconciliation gate.
+pub fn apply_journal_records(
+    catalog: &mut Catalog,
+    device: &mut ZonedDevice,
+    records: &[JournalRecord],
+    checkpoint_seq: CommitSeq,
+    report: &mut RecoveryReport,
+) -> Result<()> {
     let mut pending: HashMap<CommitSeq, PendingWrite> = HashMap::new();
     let mut relocation_moves: HashMap<CommitSeq, Vec<(String, Extent, Extent)>> = HashMap::new();
-    for record in read.records {
-        if record.seq() <= report.checkpoint_seq { continue; }
+    for record in records {
+        if record.seq() <= checkpoint_seq { continue; }
         match record {
-            JournalRecord::Prepare { seq, kind, key, version, request_id } => { pending.insert(seq, PendingWrite { kind, key, version, request_id, extent: None }); }
+            JournalRecord::Prepare { seq, kind, key, version, request_id } => { pending.insert(*seq, PendingWrite { kind: *kind, key: key.clone(), version: *version, request_id: request_id.clone(), extent: None }); }
             JournalRecord::Commit { seq, extent } => {
-                let write = pending.get_mut(&seq).ok_or_else(|| Error::RecoveryConflict(format!("commit {seq} has no prepare")))?;
+                let write = pending.get_mut(seq).ok_or_else(|| Error::RecoveryConflict(format!("commit {seq} has no prepare")))?;
                 write.extent = Some(extent.clone());
                 match write.kind {
-                    FrameKind::Data | FrameKind::Relocated => catalog.replay_data(write.key.clone(), write.version, seq, write.request_id.clone(), extent)?,
-                    FrameKind::Tombstone => catalog.replay_delete(write.key.clone(), write.version, seq, write.request_id.clone(), extent)?,
+                    FrameKind::Data | FrameKind::Relocated => catalog.replay_data(write.key.clone(), write.version, *seq, write.request_id.clone(), extent.clone())?,
+                    FrameKind::Tombstone => catalog.replay_delete(write.key.clone(), write.version, *seq, write.request_id.clone(), extent.clone())?,
                 }
-                pending.remove(&seq);
+                pending.remove(seq);
                 report.replayed_commits += 1;
             }
-            JournalRecord::RelocateBegin { seq, .. } => { relocation_moves.entry(seq).or_default(); }
-            JournalRecord::RelocateMove { seq, key, old_extent, new_extent } => relocation_moves.entry(seq).or_default().push((key, old_extent, new_extent)),
+            JournalRecord::RelocateBegin { seq, .. } => { relocation_moves.entry(*seq).or_default(); }
+            JournalRecord::RelocateMove { seq, key, old_extent, new_extent } => relocation_moves.entry(*seq).or_default().push((key.clone(), old_extent.clone(), new_extent.clone())),
             JournalRecord::RelocateCommit { seq } => {
-                let moves = relocation_moves.remove(&seq).ok_or_else(|| Error::RecoveryConflict(format!("relocation {seq} has no begin")))?;
-                catalog.replay_relocations(seq, &moves)?;
+                let moves = relocation_moves.remove(seq).ok_or_else(|| Error::RecoveryConflict(format!("relocation {seq} has no begin")))?;
+                catalog.replay_relocations(*seq, &moves)?;
                 report.replayed_relocations += 1;
             }
             JournalRecord::ZoneReset { zone, generation, .. } => {
-                let actual = device.report(zone)?.generation;
-                if actual < generation { return Err(Error::RecoveryConflict(format!("journal records reset generation {generation} for zone {zone}, device reports {actual}"))); }
-                if actual == generation { catalog.forget_zone_after_reset(zone)?; }
+                let actual = device.report(*zone)?.generation;
+                if actual < *generation { return Err(Error::RecoveryConflict(format!("journal records reset generation {generation} for zone {zone}, device reports {actual}"))); }
+                if actual == *generation { catalog.forget_zone_after_reset(*zone)?; }
             }
             JournalRecord::Checkpoint { .. } => {}
         }
     }
     report.ignored_prepares = pending.len() + relocation_moves.len();
-    validate_catalog_extents(device, &catalog, &mut report)?;
-    Ok((catalog, report))
+    validate_catalog_extents(device, catalog, report)?;
+    Ok(())
 }
 
 fn validate_catalog_extents(device: &mut ZonedDevice, catalog: &Catalog, report: &mut RecoveryReport) -> Result<()> {
