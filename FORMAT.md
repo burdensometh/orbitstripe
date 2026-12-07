@@ -49,3 +49,11 @@ Relocation writes `relocate-begin`, appends copies outside the victim, writes on
 
 `catalog.chk` begins `ORBIT-CHECKPOINT|2`. It includes geometry, the last committed sequence, mutation epoch, zone accounting, current segment records, and idempotency outcomes. Hex encoding protects arbitrary UTF-8 delimiters without changing identity. The final checksum covers every previous line including newlines.
 
+## Write lease metadata
+
+`leases.meta` begins `ORBIT-LEASES|1`, then a `next|<token>` record, one ordered `lease|...` record per zone with a current reservation, zero or more `suspended|<zone>` records, and a final `checksum|<hex>` line. The checksum covers every previous line including newlines.
+
+A lease record is `lease|zone|holder_hex|token|generation|acquired_seq|deadline_ms|start_pointer|consumed_frames|opened_slot`. `generation` pins the zone generation the reservation was issued against; the deadline is an absolute epoch-millisecond value. Both are preserved across restart and transfer. A lease whose generation no longer matches the zone report, or whose deadline has passed, grants no writes, but it does not invalidate any frame that was already committed. `opened_slot` records whether acquiring the lease opened the zone; cancelling an unconsumed lease with that flag closes the zone and returns the open-zone budget.
+
+`suspended|<zone>` means maintenance has stopped issuing new write permission for the zone; an existing unexpired lease keeps its reserved appends, but unleased appends are routed elsewhere and new leases are refused.
+

@@ -161,8 +161,24 @@ impl ZonedDevice {
     }
 
     pub fn append(&mut self, zone: ZoneId, frame: &Frame, fault: FaultPoint) -> Result<AppendPosition> {
+        self.append_pinned(zone, frame, fault, None)
+    }
+
+    /// Append a frame that was reserved for `expected_generation`.
+    ///
+    /// A reserved append is only valid while the zone is still in the
+    /// generation it was reserved against.  If the zone has been reset (for
+    /// example during reclamation) the generation advanced and the reservation
+    /// is stale; the append must be rejected instead of silently landing in the
+    /// next generation at the same physical offset.
+    pub fn append_pinned(&mut self, zone: ZoneId, frame: &Frame, fault: FaultPoint, expected_generation: Option<u64>) -> Result<AppendPosition> {
         self.ensure_writable()?;
         let report = self.report(zone)?.clone();
+        if let Some(generation) = expected_generation {
+            if report.generation != generation {
+                return Err(Error::LeaseStaleGeneration { zone, lease_generation: generation, device_generation: report.generation });
+            }
+        }
         if report.state != ZoneState::Open { return Err(Error::ZoneNotWritable { zone, state: report.state.to_string() }); }
         let physical_len = self.frame_physical_len(frame)?;
         let remaining = report.remaining(&self.geometry);

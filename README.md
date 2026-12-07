@@ -11,6 +11,18 @@ The baseline supports four end-to-end flows:
 
 It writes only inside the store directory supplied by the caller. Tests create disposable stores under the operating system's temporary directory. There is no networking, external device discovery, unsafe code, or dependency download.
 
+## Write leases
+
+A zone's append right can be handed to exactly one holder at a time through an independently managed, renewable write lease. Leases live in their own `leases.meta` file rather than in the zone report, so maintenance can suspend new write permission for a zone (see below) without disturbing the device's durable report.
+
+- `acquire_lease(zone, holder, duration_ms)` issues a token that pins the zone's **generation** and an absolute **deadline**. A zone has at most one current holder: a second acquire on a live lease is a `LeaseConflict`.
+- `renew_lease(zone, token, extend_ms)` pushes the deadline out while keeping the same token, holder, and generation.
+- `transfer_lease(zone, token, new_holder)` hands the same reservation to a new holder. It keeps the original generation and deadline, issues a fresh token, and the previous holder's late append is rejected with `LeaseTokenMismatch`.
+- `cancel_lease(zone, token)` drops the reservation. If the lease itself opened the zone and no frame was consumed, the open-zone slot is released again (the zone is closed); otherwise the slot stays with the already-consumed data.
+- `suspend_zone` / `resume_zone` temporarily stop issuing any new write permission during maintenance. An already-issued, unexpired lease keeps its reserved appends; unleased writes are routed away from the suspended zone, and a generation reset makes every old reservation stale.
+
+Expiry is a write-side event only: once a deadline passes, new appends and renewals fail with `LeaseExpired`, while every frame already committed remains readable through the ordinary catalog. Because a lease pins the generation as well as the deadline, a reservation can never "leak" into the next generation after a reset or reclaim — the reserved append is rejected at the device boundary. Restart and transfer reload the exact generation and deadline pair, so a late append from a previous holder is refused rather than silently applied.
+
 ## Build and test
 
 ```sh
@@ -40,6 +52,7 @@ See [FORMAT.md](FORMAT.md) for byte and commit contracts. In short:
 - `zones.meta` records device-reported state and write pointers. A reset increments the zone generation, invalidating stale extents.
 - `journal.log` records prepare/commit and relocation boundaries as checksummed lines. A final truncated line can be classified during recovery.
 - `catalog.chk` is an atomically replaced snapshot of logical mappings, request outcomes, and per-zone accounting.
+- `leases.meta` records each zone's current write lease (holder, token, pinned generation, deadline, consumed frames) and the maintenance-suspended set, protected by the same FNV-1a checksum as the other metadata.
 
 ## Fault controls
 

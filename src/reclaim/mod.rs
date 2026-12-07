@@ -74,7 +74,7 @@ pub fn reclaim_zone(device: &mut ZonedDevice, catalog: &mut Catalog, journal: &m
         let old = record.extent.as_ref().ok_or_else(|| Error::InvalidState("live relocation record has no extent".into()))?.clone();
         let source = device.read_frame(&old)?;
         if source.key != record.key || source.version != record.version { return Err(Error::InvalidState(format!("victim frame disagrees with catalog for {}", record.key))); }
-        let mut coordinator = AppendCoordinator { device, catalog, journal, policy: AppendPolicy { reserve_empty_zones: 0, close_open_zone_on_miss: true } };
+        let mut coordinator = AppendCoordinator { device, catalog, journal, policy: AppendPolicy { reserve_empty_zones: 0, close_open_zone_on_miss: true }, leases: None, now_ms: 0, blocked: Vec::new(), target_zone: None };
         let request_id = format!("relocate:{seq}:{}", record.key);
         let move_fault = if fault == FaultPoint::AfterRelocateOne && index == 0 { FaultPoint::None } else { FaultPoint::None };
         let new = coordinator.append_relocated(&source, seq, request_id, victim, move_fault)?;

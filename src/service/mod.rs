@@ -4,9 +4,10 @@ use crate::append::{AppendCoordinator, AppendPolicy};
 use crate::catalog::Catalog;
 use crate::device::ZonedDevice;
 use crate::error::{Error, Result};
+use crate::lease::{now_ms, LeaseCancelReport, LeaseGrant, LeaseTable, LeaseView, WriteLease};
 use crate::reclaim::{self, ReclaimPolicy, ReclaimReport};
 use crate::recovery::{recover_catalog, CheckpointStore, Journal, JournalRecord, RecoveryReport};
-use crate::types::{AppendReceipt, DeviceGeometry, FaultPoint, ZoneReport, ZoneUsage};
+use crate::types::{AppendReceipt, DeviceGeometry, FaultPoint, ZoneReport, ZoneState, ZoneUsage};
 use crate::verify::{self, VerifyReport};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,7 @@ pub struct Store {
     device: ZonedDevice,
     catalog: Catalog,
     journal: Journal,
+    leases: LeaseTable,
     config: StoreConfig,
     mode: OpenMode,
     recovery_report: RecoveryReport,
@@ -72,8 +74,9 @@ impl Store {
         fs::create_dir_all(root)?;
         let device = ZonedDevice::create(root, config.geometry)?;
         let journal = Journal::create(root)?;
+        let leases = LeaseTable::create(root)?;
         let catalog = Catalog::new(config.geometry.zone_count);
-        let mut store = Self { root: root.to_path_buf(), device, catalog, journal, config, mode: OpenMode::ReadWrite, recovery_report: RecoveryReport::default() };
+        let mut store = Self { root: root.to_path_buf(), device, catalog, journal, leases, config, mode: OpenMode::ReadWrite, recovery_report: RecoveryReport::default() };
         store.checkpoint(FaultPoint::None)?;
         Ok(store)
     }
@@ -95,9 +98,11 @@ impl Store {
             Err(err) => return Err(err),
         };
         let journal = Journal::open(root, read_only)?;
+        let leases = LeaseTable::open(root, read_only)?;
+        leases.validate(geometry.zone_count)?;
         let mut effective = config;
         effective.geometry = geometry;
-        Ok(Self { root: root.to_path_buf(), device, catalog, journal, config: effective, mode, recovery_report })
+        Ok(Self { root: root.to_path_buf(), device, catalog, journal, leases, config: effective, mode, recovery_report })
     }
 
     pub fn root(&self) -> &Path { &self.root }
@@ -107,13 +112,13 @@ impl Store {
     pub fn put(&mut self, key: &str, value: &[u8], request_id: &str) -> Result<AppendReceipt> { self.put_with_fault(key, value, request_id, FaultPoint::None) }
     pub fn put_with_fault(&mut self, key: &str, value: &[u8], request_id: &str, fault: FaultPoint) -> Result<AppendReceipt> {
         self.ensure_writable()?;
-        AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone() }.put(key, value, request_id, fault)
+        AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone(), leases: Some(&mut self.leases), now_ms: now_ms(), blocked: Vec::new(), target_zone: None }.put(key, value, request_id, fault)
     }
 
     pub fn delete(&mut self, key: &str, request_id: &str) -> Result<AppendReceipt> { self.delete_with_fault(key, request_id, FaultPoint::None) }
     pub fn delete_with_fault(&mut self, key: &str, request_id: &str, fault: FaultPoint) -> Result<AppendReceipt> {
         self.ensure_writable()?;
-        AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone() }.delete(key, request_id, fault)
+        AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone(), leases: Some(&mut self.leases), now_ms: now_ms(), blocked: Vec::new(), target_zone: None }.delete(key, request_id, fault)
     }
 
     pub fn get(&mut self, key: &str) -> Result<Vec<u8>> {
@@ -198,6 +203,160 @@ impl Store {
     }
 
     pub fn mark_zone_offline(&mut self, zone: u32) -> Result<()> { self.ensure_writable()?; self.device.mark_offline(zone) }
+    pub fn close_zone(&mut self, zone: u32) -> Result<()> { self.ensure_writable()?; self.device.close_zone(zone) }
+
+    // --- Independently managed write leases ---------------------------------
+
+    /// Acquire the single write lease for `zone`, holding it for `duration_ms`
+    /// from now.  An unexpired lease already held for the zone rejects this
+    /// request; an expired or stale-generation record may be replaced.
+    pub fn acquire_lease(&mut self, zone: u32, holder: &str, duration_ms: u64) -> Result<LeaseGrant> {
+        let deadline = now_ms().checked_add(duration_ms).ok_or_else(|| Error::InvalidArgument("lease duration overflows the deadline clock".into()))?;
+        self.acquire_lease_until(zone, holder, deadline)
+    }
+
+    /// Acquire a lease with an explicit absolute deadline (milliseconds since
+    /// the Unix epoch).  The deadline and the zone generation are persisted so
+    /// a later restart or transfer restores exactly the same reservation.
+    pub fn acquire_lease_until(&mut self, zone: u32, holder: &str, deadline_ms: u64) -> Result<LeaseGrant> {
+        self.ensure_writable()?;
+        if holder.is_empty() || holder.len() > 256 { return Err(Error::InvalidArgument("lease holder must contain 1..=256 bytes".into())); }
+        let report = self.device.report(zone)?.clone();
+        if self.leases.is_suspended(zone) { return Err(Error::LeaseSuspended { zone }); }
+        if let Some(existing) = self.leases.lease(zone) {
+            let current = now_ms() < existing.deadline_ms && existing.generation == report.generation;
+            if current { return Err(Error::LeaseConflict { zone }); }
+        }
+        let opened_slot = match report.state {
+            ZoneState::Open => false,
+            ZoneState::Empty | ZoneState::Closed => { self.device.open_zone(zone)?; true }
+            ZoneState::Full | ZoneState::Offline => return Err(Error::ZoneNotWritable { zone, state: report.state.to_string() }),
+        };
+        let token = self.leases.next_token_value();
+        let lease = WriteLease {
+            zone,
+            holder: holder.to_string(),
+            token,
+            generation: report.generation,
+            acquired_seq: self.catalog.last_commit_seq(),
+            deadline_ms,
+            start_write_pointer: report.write_pointer,
+            consumed_frames: 0,
+            opened_slot,
+        };
+        self.leases.upsert_new(lease.clone())?;
+        Ok(LeaseGrant::from_lease(&lease))
+    }
+
+    /// Extend the deadline of a live lease without changing its token, zone,
+    /// holder, or pinned generation.  An expired or stale lease cannot be
+    /// renewed; reacquire instead.
+    pub fn renew_lease(&mut self, zone: u32, token: u64, extend_ms: u64) -> Result<LeaseGrant> {
+        self.ensure_writable()?;
+        let mut lease = self.leases.lease(zone).cloned().ok_or(Error::LeaseNotHeld { zone })?;
+        if lease.token != token { return Err(Error::LeaseTokenMismatch { zone }); }
+        let now = now_ms();
+        if now >= lease.deadline_ms { return Err(Error::LeaseExpired { zone }); }
+        let generation = self.device.report(zone)?.generation;
+        if generation != lease.generation { return Err(Error::LeaseStaleGeneration { zone, lease_generation: lease.generation, device_generation: generation }); }
+        lease.deadline_ms = lease.deadline_ms.max(now).checked_add(extend_ms).ok_or_else(|| Error::InvalidArgument("lease renewal overflows the deadline clock".into()))?;
+        self.leases.replace(lease.clone())?;
+        Ok(LeaseGrant::from_lease(&lease))
+    }
+
+    /// Hand the same reservation to a new holder.  The zone generation and the
+    /// original deadline are preserved; only the holder and a fresh token
+    /// change, so a late append from the previous holder is rejected.
+    pub fn transfer_lease(&mut self, zone: u32, token: u64, new_holder: &str) -> Result<LeaseGrant> {
+        self.ensure_writable()?;
+        if new_holder.is_empty() || new_holder.len() > 256 { return Err(Error::InvalidArgument("lease holder must contain 1..=256 bytes".into())); }
+        let mut lease = self.leases.lease(zone).cloned().ok_or(Error::LeaseNotHeld { zone })?;
+        if lease.token != token { return Err(Error::LeaseTokenMismatch { zone }); }
+        let now = now_ms();
+        if now >= lease.deadline_ms { return Err(Error::LeaseExpired { zone }); }
+        let generation = self.device.report(zone)?.generation;
+        if generation != lease.generation { return Err(Error::LeaseStaleGeneration { zone, lease_generation: lease.generation, device_generation: generation }); }
+        lease.holder = new_holder.to_string();
+        lease.token = self.leases.next_token_value();
+        self.leases.upsert_new(lease.clone())?;
+        Ok(LeaseGrant::from_lease(&lease))
+    }
+
+    /// Cancel the lease held for `zone`.  When no frame has been consumed, the
+    /// open-zone slot the lease itself acquired is released again (the zone is
+    /// closed), restoring the `max_open_zones` budget.
+    pub fn cancel_lease(&mut self, zone: u32, token: u64) -> Result<LeaseCancelReport> {
+        self.ensure_writable()?;
+        let lease = self.leases.lease(zone).cloned().ok_or(Error::LeaseNotHeld { zone })?;
+        if lease.token != token { return Err(Error::LeaseTokenMismatch { zone }); }
+        self.leases.remove(zone)?;
+        let mut quota_released = false;
+        if lease.consumed_frames == 0 && lease.opened_slot {
+            let state = self.device.report(zone)?.state;
+            if state == ZoneState::Open { self.device.close_zone(zone)?; quota_released = true; }
+        }
+        Ok(LeaseCancelReport { zone, token, consumed_frames: lease.consumed_frames, quota_released })
+    }
+
+    /// Stop issuing any new write permission for `zone` during maintenance.
+    /// An already-issued, unexpired lease keeps its reserved appends; unleased
+    /// writes and new leases cannot touch the zone.
+    pub fn suspend_zone(&mut self, zone: u32) -> Result<()> {
+        self.ensure_writable()?;
+        let report = self.device.report(zone)?.clone();
+        if matches!(report.state, ZoneState::Empty | ZoneState::Offline) {
+            return Err(Error::ZoneNotWritable { zone, state: report.state.to_string() });
+        }
+        self.leases.set_suspended(zone, true)
+    }
+
+    /// Re-enable new write permission for a suspended zone.
+    pub fn resume_zone(&mut self, zone: u32) -> Result<()> {
+        self.ensure_writable()?;
+        self.device.report(zone)?;
+        self.leases.set_suspended(zone, false)
+    }
+
+    pub fn lease_view(&self, zone: u32) -> Result<Option<LeaseView>> {
+        self.device.report(zone)?;
+        Ok(self.leases.lease(zone).map(|lease| self.leases.view(lease, now_ms(), self.device.report(zone).map(|r| r.generation).unwrap_or(0))))
+    }
+
+    pub fn lease_views(&self) -> Vec<LeaseView> {
+        self.leases.leases().map(|lease| self.leases.view(lease, now_ms(), self.device.report(lease.zone).map(|r| r.generation).unwrap_or(0))).collect()
+    }
+
+    pub fn suspended_zones(&self) -> Vec<u32> { self.leases.suspended_zones() }
+
+    /// Append under a caller-held write lease.  The commit must target the
+    /// leased zone and the lease token, generation, and deadline are all
+    /// re-validated immediately before the device write.
+    pub fn put_with_lease(&mut self, zone: u32, token: u64, key: &str, value: &[u8], request_id: &str) -> Result<AppendReceipt> {
+        self.put_with_lease_fault(zone, token, key, value, request_id, FaultPoint::None)
+    }
+
+    pub fn put_with_lease_fault(&mut self, zone: u32, token: u64, key: &str, value: &[u8], request_id: &str, fault: FaultPoint) -> Result<AppendReceipt> {
+        self.ensure_writable()?;
+        self.authorize_lease_write(zone, token)?;
+        AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone(), leases: Some(&mut self.leases), now_ms: now_ms(), blocked: Vec::new(), target_zone: Some(zone) }.put(key, value, request_id, fault)
+    }
+
+    pub fn delete_with_lease(&mut self, zone: u32, token: u64, key: &str, request_id: &str) -> Result<AppendReceipt> {
+        self.ensure_writable()?;
+        self.authorize_lease_write(zone, token)?;
+        AppendCoordinator { device: &mut self.device, catalog: &mut self.catalog, journal: &mut self.journal, policy: self.config.append_policy.clone(), leases: Some(&mut self.leases), now_ms: now_ms(), blocked: Vec::new(), target_zone: Some(zone) }.delete(key, request_id, FaultPoint::None)
+    }
+
+    fn authorize_lease_write(&self, zone: u32, token: u64) -> Result<()> {
+        let lease = self.leases.lease(zone).ok_or(Error::LeaseNotHeld { zone })?;
+        if lease.token != token { return Err(Error::LeaseTokenMismatch { zone }); }
+        let generation = self.device.report(zone)?.generation;
+        if generation != lease.generation {
+            return Err(Error::LeaseStaleGeneration { zone, lease_generation: lease.generation, device_generation: generation });
+        }
+        if now_ms() >= lease.deadline_ms { return Err(Error::LeaseExpired { zone }); }
+        Ok(())
+    }
 
     fn ensure_writable(&self) -> Result<()> {
         if self.mode != OpenMode::ReadWrite { Err(Error::ReadOnly(format!("open mode is {:?}", self.mode))) } else { Ok(()) }
